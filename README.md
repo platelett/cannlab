@@ -8,10 +8,10 @@ An independent, self-hosted Go client and SSH gateway for CANNLab. This is a com
 
 ## 使用客户端
 
-管理员已部署网关并分配权限时，从 [Releases](https://github.com/platelett/cannlab/releases/latest) 下载与系统对应的文件。macOS 和 Linux 将其命名为 `cannlab` 并授予执行权限，Windows 使用 `cannlab.exe`。也可以使用 Go 1.26 或更高版本安装。
+管理员已部署网关并分配权限时，从 [Releases](https://github.com/platelett/cannlab/releases/latest) 下载与系统对应的文件。macOS 和 Linux 将其命名为 `cannlab` 并授予执行权限，Windows 使用 `cannlab.exe`。也可以使用 Go 1.26 或更高版本安装。v2.1.0 的模块路径没有 /v2 后缀，使用下方已验证的发布提交号安装。
 
 ```sh
-go install github.com/platelett/cannlab/cmd/cannlab@v2.1.0
+go install github.com/platelett/cannlab/cmd/cannlab@abe8df1f156390d1b70f2550f54995fb1ffc182d
 ```
 
 在终端中填入管理员提供的地址。HTTPS 地址只填协议、主机名和可选端口。SSH 主机和 API 同域时可以省略第二个变量。
