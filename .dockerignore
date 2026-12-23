@@ -1,7 +1,7 @@
 **
-!go.mod
-!go.sum
-!*.go
+!Cargo.lock
+!Cargo.toml
+!crates/
+!crates/**
 !LICENSE
-!LICENSE.*
-!reconcile.py
+!NOTICE.md

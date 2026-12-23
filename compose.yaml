@@ -1,6 +1,6 @@
 services:
   lab:
-    image: ${CANNLAB_IMAGE:-ghcr.io/platelett/cannlab:3.0.0}
+    image: ${CANNLAB_IMAGE:-ghcr.io/platelett/cannlab:4.0.0}
     build: .
     init: true
     restart: unless-stopped
@@ -9,6 +9,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       CANNLAB_SSH_HOST: ${CANNLAB_SSH_HOST:-localhost}
+      CANNLAB_IDLE_SECONDS: ${CANNLAB_IDLE_SECONDS:-180}
     ports:
       - "127.0.0.1:${CANNLAB_HTTP_PORT:-8080}:8080/tcp"
       - "${CANNLAB_SSH_BIND:-127.0.0.1}:2210-2219:2210-2219/tcp"

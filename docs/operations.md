@@ -13,7 +13,7 @@ docker compose up -d --build
 **GitHub Container Registry**
 
 ```sh
-docker pull ghcr.io/platelett/cannlab:3.0.0
+docker pull ghcr.io/platelett/cannlab:4.0.0
 docker compose up -d --no-build
 ```
 
@@ -24,7 +24,7 @@ docker compose up -d --no-build
 ```sh
 grep '  cannlab-image-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
 docker load -i cannlab-image-linux-amd64.tar.gz
-docker tag ghcr.io/platelett/cannlab:3.0.0-amd64 ghcr.io/platelett/cannlab:3.0.0
+docker tag ghcr.io/platelett/cannlab:4.0.0-amd64 ghcr.io/platelett/cannlab:4.0.0
 docker compose up -d --no-build --pull never
 ```
 
@@ -35,17 +35,17 @@ docker compose up -d --no-build --pull never
 - 修改 `.env` 后运行 `docker compose up -d`。重建容器会中断当前连接并清空临时登录。SSH 客户端首次连接前，通过可信管理连接运行 `./lab port hostkey | ssh-keygen -lf -` 对照指纹。
 - 网关需要访问 GitCode、CANNLab 的 HTTPS 和 WSS 服务。账号需具备平台相应资源的访问权限。
 
-## v2 升级
+## 从 v3 升级
 
-这是一次破坏性升级。先停止旧网关并备份旧代码和数据卷。v3 使用独立的 SQLite 文件 `/auth/gateway.db`，不导入 accounts.json、旧用户或旧 Key。如果沿用原来可信的网关主机密钥，请确保只有该服务可读。换主机密钥后先核对指纹。重新完成以下配置，确认新入口可用后妥善处理旧凭证。不要同时运行两个使用相同端口的网关。
+停服并备份数据库和密钥。首次启动会迁移 v3 SQLite 数据，旧公钥只有唯一匹配的有效 SSH 授权时才自动绑定，否则需管理员核对并重新登记。原有 Key 不自动增加 jobs 权限。回滚需恢复旧数据库及镜像。不得并行运行两个控制器。v2 JSON 数据不自动导入。
 
 ## 实例前提
 
-只用于平台和管理员明确授权的环境。目标实例需要 Linux、可持久化的 /home、/usr/bin/python3、Bash、useradd、groupadd、usermod 和支持非交互 sudo 的平台管理账号。SFTP 需要 /usr/lib/openssh/sftp-server。首次启用前请核对这些路径和适用的平台规则。普通用户不会加入管理账号的组。实例没有现成的 NPU 设备时，不要求有 NPU。
+只用于平台和管理员明确授权的环境。目标实例需要 Linux、可持久化的 /home、可执行的 /run、sha256sum、getent、Bash、useradd、groupadd、usermod 和支持非交互 sudo 的平台管理账号。SFTP 需要 /usr/lib/openssh/sftp-server。首次启用前请核对这些路径和适用的平台规则。普通用户不会加入管理账号的组。实例没有现成的 NPU 设备时，不要求有 NPU。
 
 ## 管理员操作
 
-在网关主机使用 `./lab`。示例中 team 是 GitCode 登录名，my-lab 是实例名称，alice 是实例内部的 Linux 用户。三者含义不同。
+在网关主机使用 `./lab`。示例中 team 是 GitCode 登录名，my-lab 是实例名称，alice 是实例内部的 Linux 用户。三者含义不同。INSTANCE_ID 从 list 输出复制完整 ID。第一个 laptop 是设备标签，第二个是授权名。Key 只输出一次，请保密。
 
 ```sh
 ./lab auth login
@@ -53,7 +53,8 @@ docker compose up -d --no-build --pull never
 ./lab list
 ./lab port bind 2210 team my-lab
 ./lab user add my-lab alice
-./lab ssh-key add my-lab alice laptop < laptop.pub
+./lab key create --name laptop --accounts team --instances INSTANCE_ID --users alice --scopes read,ssh,jobs,start,stop --ttl 720h
+./lab ssh-key add my-lab alice laptop laptop < laptop.pub
 ./lab user list my-lab
 ./lab port config
 ./lab port hostkey | ssh-keygen -lf -
@@ -65,10 +66,10 @@ docker compose up -d --no-build --pull never
 
 ## 授权
 
-请将 INSTANCE_ID 替换为 list 第一列中的完整实例 ID。将 API Key 通过可信的保密渠道交给设备所有者，命令只输出一次。以下示例允许查询和登录 alice。
+请将 INSTANCE_ID 替换为 list 第一列中的完整实例 ID。将 API Key 通过可信的保密渠道交给设备所有者，命令只输出一次。以下示例为另一台设备授权。
 
 ```sh
-./lab key create --name laptop --accounts team --instances INSTANCE_ID --users alice --scopes read,ssh --ttl 720h
+./lab key create --name desktop --accounts team --instances INSTANCE_ID --users alice --scopes read,ssh --ttl 720h
 ./lab key list
 ```
 
@@ -81,11 +82,12 @@ docker compose up -d --no-build --pull never
 | users | 管理指定 Linux 用户。手动执行整机 sync 需要 --users '*'。 |
 | ssh | 已登记的用户公钥可通过 SSH 登录。 |
 | ssh-keys | 管理指定用户的公钥，需要 read 和 ssh。 |
+| jobs | 按用户提交、查询、跟踪日志和取消作业。拥有 users 权限时可管理授权用户的其他作业。 |
 | exec | 通过 HTTPS 以指定普通用户身份执行命令，无需 SSH 公钥。 |
 
---accounts、--instances、--users 和 --scopes 支持逗号分隔。省略 --instances 会覆盖所选账号的全部实例，包括将来新增的实例。限定 ID 时只允许指定一个 GitCode 账号。ssh、exec、users、ssh-keys 都需要显式指定 Linux 用户范围。--users '*' 拥有该范围内所有当前和未来用户的相应权限，仅交给可信管理员。预设有效期 30 天，最长 365 天。
+--accounts、--instances、--users 和 --scopes 支持逗号分隔。省略 --instances 会覆盖所选账号的全部实例，包括将来新增的实例。限定 ID 时只允许指定一个 GitCode 账号。jobs、ssh、exec、users、ssh-keys 都需要显式指定 Linux 用户范围。--users '*' 拥有该范围内所有当前和未来用户的相应权限，仅交给可信管理员。预设有效期 30 天，最长 365 天。
 
-**SSH 公钥属于用户。** 标准 SSH 不携带 API Key，网关要求指定用户至少有一份有效的 ssh 授权，并核对该用户的公钥和初始化状态。撤销一个 Key 不会自动删除用户的公钥。若仍有其他覆盖该用户的有效授权，用户仍可登录。丢失设备时必须同时撤销 API Key 和对应设备公钥。禁用用户可阻止该用户全部公钥登录。
+**设备公钥绑定到具体的 API Key。** 普通 SSH 只发送公钥认证。网关核对实例、Linux 用户、设备指纹和登记时绑定的授权。吊销或过期后，其他授权不会自动接管该公钥。重新分配时先移除原绑定，再登记公钥。通过 CLI 登记时绑定当前 Key，本地管理员可在标签后指定授权名。没有唯一匹配项时必须显式指定。
 
 ```sh
 ./lab ssh-key remove my-lab alice laptop
@@ -107,7 +109,7 @@ cannlab ssh-config my-lab
 
 客户端用网关 API Key 登录。HTTPS 地址可包含端口，不加路径。Windows PowerShell 示例为 `$env:CANNLAB_API_URL = 'https://gateway.example.com'`。默认按网关地址分开保存 Key。`CANNLAB_KEY_FILE` 可指定凭证文件。客户端只会选择和注册公钥匹配的本机 SSH 身份，非默认路径可用 `CANNLAB_IDENTITY_FILE` 指定。保留对应 .pub 文件。
 
-将 `cannlab ssh-config` 输出核对后合并到 OpenSSH 配置，即可使用 `ssh cannlab-2210-alice`、`sftp cannlab-2210-alice` 或 VS Code Remote-SSH。使用自定义密钥时在配置中添加 IdentityFile。CLI 有多个可选用户时需要 --user。短命令可用 `cannlab exec my-lab --user alice -- uname -m`，约 60 秒超时，每个输出流最多 1 MiB。长任务用 SSH。
+将 `cannlab ssh-config` 输出核对后合并到 OpenSSH 配置，即可使用 `ssh cannlab-2210-alice`、`sftp cannlab-2210-alice` 或 VS Code Remote-SSH。使用自定义密钥时在配置中添加 IdentityFile。CLI 有多个可选用户时需要 --user。短命令可用 `cannlab exec my-lab --user alice -- uname -m`，请求总超时约 100 秒，每个输出流最多 2 MiB。长任务推荐使用 submit。
 
 ## 用户的生命周期
 
@@ -126,6 +128,6 @@ cannlab user remove my-lab bob
 ```
 
 - 每个实例从 2001 至 2999 按顺序分配相同数值的 UID 和 GID。同名用户或编号冲突会停止同步，已有非托管用户不会被接管。
-- disable 拒绝新登录、保留公钥。remove 同时清除公钥。两者都保留 UID、目录和数据，不执行 userdel 或删除文件。enable 恢复原身份。已建立的 SSH 会话每 5 秒检查授权，撤权不会自动撤回已提交的云任务。
+- disable 拒绝新登录、保留公钥。remove 同时清除公钥。两者都保留 UID、目录和数据，不执行 userdel 或删除文件。enable 恢复原身份。已建立的 SSH 会话每 5 秒检查授权，禁用会请求取消该用户的队列作业，已脱离网关的进程需要单独检查。
 - 网关启动时、检测到实例重新开机时、手动同步时以及建立用户会话前执行核对。后台约 45 秒一轮，运行中约每 10 分钟复核。pending 为等待同步，ready 为通过，failed 为未完成。失败时检查管理员 sudo、UID 冲突、主目录归属、主机密钥和 NPU 设备权限，然后重新执行 sync。平台重建导致的主机密钥变化必须由管理员独立核实。
 - 用户主目录设为 0700。如果 /home 可由组或其他用户写入，初始化会在保留原权限的基础上增加 sticky bit，阻止用户互相重命名或删除主目录。已存在的主目录需要正确的 UID/GID，不会递归修改文件归属。NPU 登录会话包含标准 Ascend 驱动库路径。特定镜像装在管理用户私有目录里的软件包不自动共享。

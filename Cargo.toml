@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/core","crates/cli","crates/runner","crates/server"]
+
+[workspace.package]
+version="4.0.0"
+edition="2024"
+rust-version="1.95"
+license="MIT"
+repository="https://github.com/platelett/cannlab"
+
+[profile.release]
+strip="symbols"
+opt-level=2
+
+[workspace.dependencies]
+anyhow="1"
+serde={version="1",features=["derive"]}
+serde_json="1"
+libc="0.2"
+sha2="0.10"
+base64="0.22"
+clap={version="4",features=["derive","env"]}
+rpassword="7"
+reqwest={version="0.12",default-features=false,features=["json","rustls-tls-webpki-roots"]}
+tokio={version="1",features=["rt-multi-thread","io-util","macros","time","sync","signal","net","fs","process"]}
+cannlab-core={path="crates/core"}

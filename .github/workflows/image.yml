@@ -1,43 +1,44 @@
 name: Publish gateway image
-
 on:
-  push:
-    tags: ['v*.*.*']
+  release:
+    types: [published]
   workflow_dispatch:
-
 permissions:
   contents: read
   packages: write
-
 concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   gateway:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push both target platforms
+      - name: Verify and publish release images
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker buildx build --platform linux/amd64,linux/arm64 \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag "$image:${GITHUB_REF_NAME#v}" --tag "$image:latest" \
-            --push .
+          version="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            -p 'cannlab-image-linux-*.tar.gz' -p SHA256SUMS
+          for arch in amd64 arm64; do
+            file="cannlab-image-linux-$arch.tar.gz"
+            grep -F "  $file" SHA256SUMS | sha256sum --check -
+            docker load -i "$file"
+            ref="$image:$version-$arch"
+            test "$(docker image inspect --format '{{.Architecture}}' "$ref")" = "$arch"
+            docker push "$ref"
+          done
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
+            "$image:$version-amd64" "$image:$version-arm64"

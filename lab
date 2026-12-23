@@ -13,7 +13,7 @@ case "$*" in
 ./lab delete ID [--confirm 确认值]   默认仅预览，配对环境需确认两个 ID
 ./lab user add|disable|enable|remove ID 用户名
 ./lab user list|sync ID
-./lab ssh-key add ID 用户名 标签 < 客户端.pub
+./lab ssh-key add ID 用户名 标签 [授权名] < 客户端.pub
 ./lab ssh-key list ID 用户名
 ./lab ssh-key remove ID 用户名 标签
 ./lab audit                        查看最近的审计记录
@@ -33,7 +33,7 @@ EOF
     exit 0;;
   up) dc up -d; exit 0;;
   down) dc down; exit 0;;
-  logout) dc exec -T lab cannlab logout; exit 0;;
+  logout) dc exec -T lab cannlab-server logout; exit 0;;
 esac
 case "$1" in
   auth) shift; case "${1:-}" in login|switch|logout) ;; *) set -- __accounts "$@";; esac;;
@@ -54,17 +54,17 @@ case "${1:-}" in
       esac
     done
     if [[ "$mode" == cli ]]; then
-      gitcode auth token --hostname gitcode.com | dc exec -T lab cannlab auth login --from-cli ${persist[@]+"${persist[@]}"}
+      gitcode auth token --hostname gitcode.com | dc exec -T lab cannlab-server auth login --from-cli ${persist[@]+"${persist[@]}"}
     elif [[ "$mode" == pipe || ! -t 0 ]]; then
       if [[ -t 0 ]]; then echo '请通过管道提供 Token' >&2; exit 2; fi
-      dc exec -T lab cannlab auth login --with-token ${persist[@]+"${persist[@]}"}
+      dc exec -T lab cannlab-server auth login --with-token ${persist[@]+"${persist[@]}"}
     else
-      dc exec lab cannlab auth login ${persist[@]+"${persist[@]}"}
+      dc exec lab cannlab-server auth login ${persist[@]+"${persist[@]}"}
     fi
     exit 0;;
-  switch|logout) dc exec -T lab cannlab auth "$@"; exit 0;;
-  key|port|api|audit) dc exec -T lab cannlab "$@"; exit 0;;
-  __accounts) shift; dc exec -T lab cannlab auth "$@"; exit 0;;
+  switch|logout) dc exec -T lab cannlab-server auth "$@"; exit 0;;
+  key|port|api|audit) dc exec -T lab cannlab-server "$@"; exit 0;;
+  __accounts) shift; dc exec -T lab cannlab-server auth "$@"; exit 0;;
 esac
 user=()
 if [[ "${1:-}" == -u || "${1:-}" == --user ]]; then
@@ -77,7 +77,7 @@ case "$op" in
   *) echo "请执行 ./lab help" >&2; exit 2;;
 esac
 if [[ "$op" == admin-ssh && -t 0 && -t 1 && $# == 2 ]]; then
-  dc exec -e TERM=xterm-256color lab cannlab ${user[@]+"${user[@]}"} "$@"
+  dc exec -e TERM=xterm-256color lab cannlab-server ${user[@]+"${user[@]}"} "$@"
 else
-  dc exec -T lab cannlab ${user[@]+"${user[@]}"} "$@"
+  dc exec -T lab cannlab-server ${user[@]+"${user[@]}"} "$@"
 fi
