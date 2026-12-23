@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd)
+dc() { docker compose --project-directory "$root" -f "$root/compose.yaml" "$@"; }
+case "$*" in
+  ""|help|-h|--help)
+    cat <<'EOF'
+./lab list [--json]                查询 CANNLab 实例
+./lab show ID                      显示实例详情
+./lab start ID | ./lab stop ID     启动或停止云端环境
+./lab spec ID 新名称 > my.local.json   从已有实例导出创建规格
+./lab create [--apply] < my.local.json  默认仅预览，--apply 提交
+./lab delete ID [--confirm 确认值]   默认仅预览，配对环境需确认两个 ID
+./lab ssh ID [-- 命令 参数...]       SSH 登录或执行单条命令，不自动开机
+./lab exec ID -- 命令 参数...        非交互执行，不自动开机
+./lab auth login [--persist]       隐藏输入 GitCode Token，默认仅本次运行有效
+./lab auth login --with-token      从标准输入读取 Token
+./lab auth login --gitcode         从本机 GitCode CLI 接入
+./lab auth status [--check] [--json]   列出账号，* 表示当前账号
+./lab auth switch -u 用户名        切换默认账号
+./lab auth logout [-u 用户名]      从容器移除当前或指定账号
+./lab -u 用户名 list               只对本条命令指定账号
+./lab key help                     管理网络 API Key
+./lab key list                     查看授权范围与到期时间
+./lab port help                    绑定标准 SSH 端口到实例
+./lab up | ./lab down              启停本地容器，不改变云端实例状态
+EOF
+    exit 0;;
+  up) dc up -d; exit 0;;
+  down) dc down; exit 0;;
+  logout) dc exec -T lab cannlab logout; exit 0;;
+esac
+case "$1" in
+  auth) shift; case "${1:-}" in login|switch|logout) ;; *) set -- __accounts "$@";; esac;;
+
+esac
+case "${1:-}" in
+  login)
+    shift
+    persist=()
+    mode=token
+    for arg in "$@"; do
+      case "$arg" in
+        --persist) persist=(--persist);;
+        --with-token|--token-stdin) mode=pipe;;
+        --gitcode) mode=cli;;
+        --token) mode=token;;
+        *) echo '请勿在命令行中放入 Token，请执行 ./lab auth login' >&2; exit 2;;
+      esac
+    done
+    if [[ "$mode" == cli ]]; then
+      gitcode auth token --hostname gitcode.com | dc exec -T lab cannlab auth login --from-cli ${persist[@]+"${persist[@]}"}
+    elif [[ "$mode" == pipe || ! -t 0 ]]; then
+      if [[ -t 0 ]]; then echo '请通过管道提供 Token' >&2; exit 2; fi
+      dc exec -T lab cannlab auth login --with-token ${persist[@]+"${persist[@]}"}
+    else
+      dc exec lab cannlab auth login ${persist[@]+"${persist[@]}"}
+    fi
+    exit 0;;
+  switch|logout) dc exec -T lab cannlab auth "$@"; exit 0;;
+  key|port|api) dc exec -T lab cannlab "$@"; exit 0;;
+  __accounts) shift; dc exec -T lab cannlab auth "$@"; exit 0;;
+esac
+user=()
+if [[ "${1:-}" == -u || "${1:-}" == --user ]]; then
+  [[ $# -ge 3 && -n "$2" ]] || { echo '用法 ./lab -u 用户名 命令' >&2; exit 2; }
+  user=(-u "$2"); shift 2
+fi
+op=${1:-help}
+case "$op" in
+  list|status|show|start|stop|spec|create|delete|ssh|exec) ;;
+  *) echo "请执行 ./lab help" >&2; exit 2;;
+esac
+if [[ "$op" == ssh && -t 0 && -t 1 && $# == 2 ]]; then
+  dc exec -e TERM=xterm-256color lab cannlab ${user[@]+"${user[@]}"} "$@"
+else
+  dc exec -T lab cannlab ${user[@]+"${user[@]}"} "$@"
+fi

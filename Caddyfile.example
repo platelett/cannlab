@@ -1,0 +1,7 @@
+gateway.example.com {
+    @api path /v1/accounts /v1/accounts/*
+    handle @api {
+        reverse_proxy 127.0.0.1:8080
+    }
+    respond 404
+}
