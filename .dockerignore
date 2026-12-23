@@ -4,3 +4,4 @@
 !*.go
 !LICENSE
 !LICENSE.*
+!reconcile.py

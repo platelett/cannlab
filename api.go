@@ -30,6 +30,7 @@ func (s store) apiCommand(a []string) error {
 	if e := s.watchPorts(); e != nil {
 		return e
 	}
+	go s.monitor()
 	server := &http.Server{Addr: ":8080", Handler: newGateway(s), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	return server.ListenAndServe()
 }
@@ -38,6 +39,8 @@ type permit struct {
 	keyName, accountID, token string
 	accounts, scopes          []string
 	ports                     map[string]int
+	logins                    map[string][]string
+	linux                     []string
 	instances                 []string
 }
 
@@ -51,6 +54,7 @@ func (g *gateway) authorize(key, user, scope string) (permit, int) {
 		}
 		p.keyName = name
 		p.scopes = k.Scopes
+		p.linux = k.Users
 		p.instances = k.Instances
 		for _, id := range k.IDs {
 			a, ok := b.Accounts[id]
@@ -61,9 +65,17 @@ func (g *gateway) authorize(key, user, scope string) (permit, int) {
 			if strings.EqualFold(a.Login, user) && user != "" {
 				p.accountID = id
 				p.ports = map[string]int{}
-				for port, binding := range b.Ports {
-					if binding.Account == id && slices.Contains(k.Scopes, "ssh") && permitsInstance(k.Instances, binding.ID) && len(k.entries(id, binding.ID)) > 0 {
-						p.ports[binding.ID] = port
+				p.logins = map[string][]string{}
+				for port, v := range b.Ports {
+					if v.Account != id {
+						continue
+					}
+					t := target{id, v.ID}
+					for _, person := range b.people(t) {
+						if person.Enabled && len(person.Keys) > 0 && k.permits(t, person.Name, "ssh") && person.Name != v.User {
+							p.ports[v.ID] = port
+							p.logins[v.ID] = append(p.logins[v.ID], person.Name)
+						}
 					}
 				}
 				p.token = g.s.token(a)
@@ -105,8 +117,8 @@ func deny(w http.ResponseWriter, code int) {
 	}
 	sendJSON(w, code, map[string]string{"error": http.StatusText(code)})
 }
-func summary(r instance) map[string]any {
-	return map[string]any{"id": r.ID, "name": r.Name, "status": r.state(), "user": r.user(), "desc": r.Desc}
+func (p permit) summary(r instance) map[string]any {
+	return map[string]any{"id": r.ID, "name": r.Name, "status": r.state(), "users": p.logins[string(r.ID)], "desc": r.Desc}
 }
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -139,7 +151,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(w, code)
 			return
 		}
-		sendJSON(w, 200, map[string]any{"accounts": p.accounts, "scopes": p.scopes})
+		sendJSON(w, 200, map[string]any{"accounts": p.accounts, "scopes": p.scopes, "users": p.linux})
 		return
 	}
 	if len(path) < 4 || path[2] == "" || path[3] != "instances" || len(path) > 6 {
@@ -159,7 +171,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(path) == 6 {
 		action = path[5]
 		switch action {
-		case "start", "stop", "delete", "exec":
+		case "start", "stop", "delete", "exec", "users":
 			scope = action
 		case "spec":
 		case "ssh-keys":
@@ -195,6 +207,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	g.s.record(p.keyName, "api."+action, target{p.accountID, id}, "", "request")
 	log.Printf("key=%s account=%q action=%s id=%s", p.keyName, user, action, id)
 	c := &client{token: p.token, transport: g.s.transport, allowedInstances: p.instances}
 	if action == "create" || action == "delete" || action == "spec" {
@@ -212,7 +225,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !permitsInstance(p.instances, string(v.ID)) {
 				continue
 			}
-			m := summary(v)
+			m := p.summary(v)
 			if port := p.ports[string(v.ID)]; port > 0 {
 				m["ssh_port"] = port
 			}
@@ -227,10 +240,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
+	case "users":
+		g.usersHTTP(w, r, key, p, item)
 	case "ssh-keys":
 		g.sshKeysHTTP(w, r, key, p, id)
 	case "show":
-		m := summary(item)
+		m := p.summary(item)
 		if port := p.ports[id]; port > 0 {
 			m["ssh_port"] = port
 		}
@@ -245,7 +260,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			goal, from = from, goal
 		}
 		if item.state() == goal {
-			sendJSON(w, 200, summary(item))
+			sendJSON(w, 200, p.summary(item))
 			return
 		}
 		if item.state() != from && !(action == "stop" && item.state() == "EXCEPTION") {
@@ -256,6 +271,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(w, 502)
 			return
 		}
+		g.s.markBoot(target{p.accountID, id})
 		sendJSON(w, 202, map[string]string{"submitted": action, "id": id})
 	case "exec":
 		if item.state() != "RUNNING" {
@@ -269,7 +285,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(w, 429)
 			return
 		}
-		executeHTTP(ctx, w, r, c, item)
+		g.s.executeHTTP(ctx, w, r, p, key, item)
 	default:
 		deny(w, 404)
 	}

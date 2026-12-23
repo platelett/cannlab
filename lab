@@ -11,8 +11,13 @@ case "$*" in
 ./lab spec ID 新名称 > my.local.json   从已有实例导出创建规格
 ./lab create [--apply] < my.local.json  默认仅预览，--apply 提交
 ./lab delete ID [--confirm 确认值]   默认仅预览，配对环境需确认两个 ID
-./lab ssh ID [-- 命令 参数...]       SSH 登录或执行单条命令，不自动开机
-./lab exec ID -- 命令 参数...        非交互执行，不自动开机
+./lab user add|disable|enable|remove ID 用户名
+./lab user list|sync ID
+./lab ssh-key add ID 用户名 标签 < 客户端.pub
+./lab ssh-key list ID 用户名
+./lab ssh-key remove ID 用户名 标签
+./lab audit                        查看最近的审计记录
+./lab admin-ssh ID                 仅本机管理员维护
 ./lab auth login [--persist]       隐藏输入 GitCode Token，默认仅本次运行有效
 ./lab auth login --with-token      从标准输入读取 Token
 ./lab auth login --gitcode         从本机 GitCode CLI 接入
@@ -58,7 +63,7 @@ case "${1:-}" in
     fi
     exit 0;;
   switch|logout) dc exec -T lab cannlab auth "$@"; exit 0;;
-  key|port|api) dc exec -T lab cannlab "$@"; exit 0;;
+  key|port|api|audit) dc exec -T lab cannlab "$@"; exit 0;;
   __accounts) shift; dc exec -T lab cannlab auth "$@"; exit 0;;
 esac
 user=()
@@ -68,10 +73,10 @@ if [[ "${1:-}" == -u || "${1:-}" == --user ]]; then
 fi
 op=${1:-help}
 case "$op" in
-  list|status|show|start|stop|spec|create|delete|ssh|exec) ;;
+  list|status|show|start|stop|spec|create|delete|user|ssh-key|admin-ssh) ;;
   *) echo "请执行 ./lab help" >&2; exit 2;;
 esac
-if [[ "$op" == ssh && -t 0 && -t 1 && $# == 2 ]]; then
+if [[ "$op" == admin-ssh && -t 0 && -t 1 && $# == 2 ]]; then
   dc exec -e TERM=xterm-256color lab cannlab ${user[@]+"${user[@]}"} "$@"
 else
   dc exec -T lab cannlab ${user[@]+"${user[@]}"} "$@"

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -24,7 +25,7 @@ import (
 var api string
 var domain string
 
-const help = `cannlab v2.1.0
+const help = `cannlab v3.0.0
 设置 CANNLAB_API_URL=https://gateway.example.com，可选 CANNLAB_SSH_HOST=ssh.example.com
 cannlab auth login [--with-token]   登录 API Key，支持隐藏输入或管道
 cannlab auth status                 列出该 Key 授权的账号
@@ -36,18 +37,21 @@ cannlab start 实例 | cannlab stop 实例
 cannlab spec 实例 新名称 > stage.json
 cannlab create [--apply] < stage.json
 cannlab delete 实例 [--confirm 确认值]
-cannlab ssh 实例 [-- 命令 参数...]
+cannlab user add|enable|disable|remove 实例 用户名
+cannlab user list|sync 实例 [--json]
+cannlab ssh 实例 [--user 用户名] [-- 命令 参数...]
 cannlab ssh-config [实例]
-cannlab ssh-key list 实例
-cannlab ssh-key add 实例 文件.pub [标签]
-cannlab ssh-key remove 实例 标签或指纹
-cannlab exec 实例 -- 命令 参数...
+cannlab ssh-key list 实例 用户名
+cannlab ssh-key add 实例 用户名 文件.pub [标签]
+cannlab ssh-key remove 实例 用户名 标签或指纹
+cannlab exec 实例 --user 用户名 -- 命令 参数...
 实例可用唯一名称或完整 ID。SSH 调用系统 OpenSSH，默认不自动开机。`
 
 type client struct{ key, path, account string }
-type grant struct{ Accounts, Scopes []string }
+type grant struct{ Accounts, Scopes, Users []string }
 type instance struct {
 	ID, Name, Status, User, Desc string
+	Users                        []string
 	Port                         int `json:"ssh_port"`
 }
 
@@ -249,6 +253,7 @@ func (c *client) auth(a []string) error {
 		fmt.Println(m, name)
 	}
 	fmt.Println("权限", strings.Join(g.Scopes, ", "))
+	fmt.Println("Linux 用户", strings.Join(g.Users, ", "))
 	return nil
 }
 func target(v instance) error {
@@ -261,7 +266,7 @@ func printConfig(v instance) error {
 	if e := target(v); e != nil {
 		return e
 	}
-	fmt.Printf("Host cannlab-%d\n    HostName %s\n    Port %d\n    User %s\n    ForwardAgent no\n\n", v.Port, domain, v.Port, v.User)
+	fmt.Printf("Host cannlab-%d-%s\n    HostName %s\n    Port %d\n    User %s\n    ForwardAgent no\n\n", v.Port, v.User, domain, v.Port, v.User)
 	return nil
 }
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -320,7 +325,7 @@ func (c *client) run(a []string) error {
 		return nil
 	}
 	keyAction := ""
-	if op == "ssh-key" {
+	if op == "ssh-key" || op == "user" {
 		if len(args) < 2 {
 			return errors.New(help)
 		}
@@ -339,7 +344,7 @@ func (c *client) run(a []string) error {
 	if op == "ssh-config" && len(args) == 0 {
 		for _, v := range rows {
 			if v.Port != 0 {
-				if e = printConfig(v); e != nil {
+				if e = allConfigs(v); e != nil {
 					return e
 				}
 			}
@@ -378,16 +383,27 @@ func (c *client) run(a []string) error {
 		for _, v := range rows {
 			addr := "-"
 			if v.Port > 0 {
-				addr = fmt.Sprintf("%s@%s:%d", v.User, domain, v.Port)
+				addr = fmt.Sprintf("%s@%s:%d", strings.Join(v.Users, ","), domain, v.Port)
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", c.account, safe(v.ID), safe(v.Name), safe(v.Status), safe(addr), safe(v.Desc))
 		}
 		return w.Flush()
 	case "ssh-config":
-		return printConfig(v)
+		return allConfigs(v)
+	case "user":
+		return c.manageUsers(path, keyAction, args)
 	case "ssh-key":
 		return c.keyAction(path, keyAction, args)
 	case "ssh", "exec":
+		if len(args) >= 2 && args[0] == "--user" {
+			v.User = args[1]
+			args = args[2:]
+		} else if len(v.Users) == 1 {
+			v.User = v.Users[0]
+		}
+		if v.User == "" {
+			return errors.New("请用 --user 指定 Linux 用户名")
+		}
 		if v.Status != "RUNNING" {
 			return errors.New("实例未开机")
 		}
@@ -403,7 +419,7 @@ func (c *client) run(a []string) error {
 				Stdout, Stderr string
 				Truncated      bool
 			}
-			if e = c.call(path+"/exec", map[string]any{"argv": args[1:]}, &result); e != nil {
+			if e = c.call(path+"/exec", map[string]any{"user": v.User, "argv": args[1:]}, &result); e != nil {
 				return e
 			}
 			fmt.Print(result.Stdout)
@@ -415,6 +431,9 @@ func (c *client) run(a []string) error {
 				return exitCode(result.Exit)
 			}
 			return nil
+		}
+		if !slices.Contains(v.Users, v.User) {
+			return errors.New("该用户未绑定此实例的 SSH 端口和公钥")
 		}
 		if e = target(v); e != nil {
 			return e
@@ -513,7 +532,7 @@ func main() {
 		return
 	}
 	if args[0] == "version" || args[0] == "--version" {
-		fmt.Println("cannlab v2.1.0")
+		fmt.Println("cannlab v3.0.0")
 		return
 	}
 	var e error

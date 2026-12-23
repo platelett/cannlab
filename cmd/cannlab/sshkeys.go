@@ -45,7 +45,11 @@ func publicFile(path string) (ssh.PublicKey, string, error) {
 	return key, string(ssh.MarshalAuthorizedKey(key)), nil
 }
 func (c client) keyAction(path, action string, args []string) error {
-	body := map[string]string{"action": action}
+	if len(args) < 1 {
+		return errors.New(help)
+	}
+	body := map[string]string{"action": action, "user": args[0]}
+	args = args[1:]
 	switch action {
 	case "add":
 		if len(args) != 1 && len(args) != 2 {
@@ -78,7 +82,7 @@ func (c client) keyAction(path, action string, args []string) error {
 		return e
 	}
 	if len(rows) == 0 {
-		fmt.Println("当前 API Key 在此实例没有公钥")
+		fmt.Println("此实例用户没有公钥")
 	}
 	for _, r := range rows {
 		fmt.Println(safe(r.Label), safe(r.Fingerprint))
@@ -89,7 +93,7 @@ func (c client) keyAction(path, action string, args []string) error {
 // Match public files locally so an agent cannot silently offer credentials
 // that belong to another grant. OpenSSH alone opens the private file.
 func (c client) identities(path string, v instance) ([]string, error) {
-	rows, e := c.keys(path, map[string]string{"action": "list"})
+	rows, e := c.keys(path, map[string]string{"action": "list", "user": v.User})
 	if e != nil {
 		return nil, e
 	}
@@ -105,7 +109,7 @@ func (c client) identities(path string, v instance) ([]string, error) {
 	if file := os.Getenv("CANNLAB_IDENTITY_FILE"); file != "" {
 		choices = []string{strings.TrimSuffix(file, ".pub")}
 	} else {
-		for _, host := range []string{fmt.Sprintf("cannlab-%d", v.Port), domain} {
+		for _, host := range []string{fmt.Sprintf("cannlab-%d-%s", v.Port, v.User), domain} {
 			config, _ := exec.Command("ssh", "-G", host).Output()
 			for _, line := range strings.Split(string(config), "\n") {
 				if val, ok := strings.CutPrefix(line, "identityfile "); ok {
@@ -136,7 +140,7 @@ func (c client) identities(path string, v instance) ([]string, error) {
 		}
 	}
 	if len(chosen) == 0 {
-		return nil, errors.New("没有找到与当前授权匹配的 .pub 文件，请设置 CANNLAB_IDENTITY_FILE 或检查 ssh-key list")
+		return nil, errors.New("没有找到与指定用户匹配的 .pub 文件，请设置 CANNLAB_IDENTITY_FILE 或检查 ssh-key list")
 	}
 	return chosen, nil
 }

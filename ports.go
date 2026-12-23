@@ -48,9 +48,13 @@ func (s store) portCommand(ctx context.Context, a []string, out io.Writer) error
 					continue
 				}
 				if a[0] == "config" {
-					fmt.Fprintf(out, "Host cannlab-%d\n    HostName %s\n    Port %d\n    User %s\n    ForwardAgent no\n\n", port, publicSSHHost(), port, v.User)
+					for _, u := range b.people(target{v.Account, v.ID}) {
+						if u.Enabled {
+							fmt.Fprintf(out, "Host cannlab-%d-%s\n    HostName %s\n    Port %d\n    User %s\n    ForwardAgent no\n\n", port, u.Name, publicSSHHost(), port, u.Name)
+						}
+					}
 				} else {
-					fmt.Fprintln(out, port, b.Accounts[v.Account].Login, clean(v.Name), v.ID, v.User)
+					fmt.Fprintln(out, port, b.Accounts[v.Account].Login, clean(v.Name), v.ID)
 				}
 			}
 			return nil
@@ -111,7 +115,7 @@ func (s store) portCommand(ctx context.Context, a []string, out io.Writer) error
 		if e = s.save(b); e != nil {
 			return e
 		}
-		fmt.Fprintf(out, "ssh -p %d %s@%s\n", port, v.User, publicSSHHost())
+		fmt.Fprintf(out, "已绑定 %s:%d，使用已同步的普通用户登录\n", publicSSHHost(), port)
 		return nil
 	})
 }

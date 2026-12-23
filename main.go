@@ -184,6 +184,8 @@ func run(ctx context.Context, a []string) error {
 	}
 	op := a[0]
 	switch op {
+	case "audit":
+		return localAuth.history(os.Stdout)
 	case "port":
 		return localAuth.portCommand(ctx, a[1:], os.Stdout)
 	case "key":
@@ -191,7 +193,7 @@ func run(ctx context.Context, a []string) error {
 	case "api":
 		return localAuth.apiCommand(a[1:])
 	case "version":
-		fmt.Println("cannlab v2.1.0")
+		fmt.Println("cannlab v3.0.0")
 		return nil
 	case "login", "logout", "ready", "auth":
 		if user != "" {
@@ -223,6 +225,16 @@ func run(ctx context.Context, a []string) error {
 	if len(a) < 2 {
 		return errors.New("缺少实例名或 ID")
 	}
+	if op == "user" || op == "ssh-key" {
+		if len(a) < 3 {
+			return errors.New("缺少实例名")
+		}
+		r, e := find(rows, a[2])
+		if e != nil {
+			return e
+		}
+		return localAuth.localUser(ctx, name, r, op, a[1:])
+	}
 	r, e := find(rows, a[1])
 	if e != nil {
 		return e
@@ -237,18 +249,27 @@ func run(ctx context.Context, a []string) error {
 		if len(a) != 2 {
 			return errors.New("开关机只接受单个目标")
 		}
-		return power(ctx, cl, r, op, 4*time.Second)
+		if e = power(ctx, cl, r, op, 4*time.Second); e != nil {
+			return e
+		}
+		var t target
+		e = localAuth.locked(func(b *book) error { id, err := b.lookup(name); t = target{id, string(r.ID)}; return err })
+		if e != nil {
+			return e
+		}
+		if op == "stop" {
+			localAuth.markBoot(t)
+			return nil
+		}
+		return localAuth.reconcile(ctx, t, r, token, nil)
 	case "ssh", "exec":
-		if r.state() != "RUNNING" {
-			return errors.New("实例未运行，不会自动开机")
+		return errors.New("普通用户请使用远端 CLI。管理会话仅允许本机显式 admin-ssh")
+	case "admin-ssh":
+		if r.state() != "RUNNING" || len(a) != 2 {
+			return errors.New("admin-ssh 仅支持已开机的单个实例")
 		}
-		if len(a) == 2 && op == "ssh" {
-			return connect(ctx, cl, r, nil)
-		}
-		if len(a) < 4 || a[2] != "--" {
-			return errors.New("用法: ssh ID -- 命令 [参数...]")
-		}
-		return connect(ctx, cl, r, a[3:])
+		localAuth.record("local", "admin-ssh", target{ID: string(r.ID)}, r.user(), "request")
+		return connect(ctx, cl, r, nil)
 	}
 	return errors.New("未知命令")
 }

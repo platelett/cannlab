@@ -19,3 +19,7 @@ gateway_ed25519*
 /cannlab
 /cannlab-linux
 .DS_Store
+
+*.db
+*.db-*
+__pycache__/

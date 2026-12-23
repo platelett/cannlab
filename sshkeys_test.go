@@ -1,15 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"golang.org/x/crypto/ssh"
-	"io"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 )
@@ -33,7 +29,7 @@ func twoInstances(t *testing.T) (store, *gateway) {
 		if r.Method != "GET" {
 			t.Fatal("unexpected cloud write")
 		}
-		return reply(pair), nil
+		return reply(`{"content":[{"id":"a","status":2,"username":"developer"},{"id":"b","status":2,"username":"developer"}]}`), nil
 	})
 	if e := s.locked(func(b *book) error {
 		b.Ports = map[int]binding{2210: {"user-alice", "a", "developer", "a"}, 2211: {"user-alice", "b", "developer", "b"}}
@@ -43,137 +39,102 @@ func twoInstances(t *testing.T) (store, *gateway) {
 	}
 	return s, newGateway(s)
 }
-func TestPerInstanceKeys(t *testing.T) {
+func TestManagedIdentities(t *testing.T) {
 	s, g := twoInstances(t)
-	scopes := []string{"read", "ssh", "ssh-keys"}
-	issue := func(name string, scopes []string, ids ...string) string {
-		k, e := s.issue(name, []string{"alice"}, scopes, time.Hour, ids...)
-		if e != nil {
-			t.Fatal(e)
+	staff := target{"user-alice", "a"}
+	other := target{"user-alice", "b"}
+	if e := s.locked(func(b *book) error {
+		for _, scope := range []target{staff, other} {
+			for _, name := range []string{"anna", "ben"} {
+				if e := b.revise(scope, userRequest{"add", name}); e != nil {
+					return e
+				}
+			}
+			b.Sync[scope] = syncState{State: "ready", Revision: 2}
 		}
-		return k
-	}
-	owner := issue("owner", scopes)
-	other := issue("other", scopes)
-	ordinary := issue("normal", []string{"read", "ssh"})
-	viewer := issue("viewer", []string{"read"})
-	restricted := issue("one", append(scopes, "delete", "exec", "start", "stop"), "a")
-	const root = "/v1/accounts/alice/instances"
-	request := func(key, id, action, label, public string, expected int) string {
-		t.Helper()
-		raw, _ := json.Marshal(registration{action, label, public})
-		w := invoke(g, key, "POST", root+"/"+id+"/ssh-keys", string(raw))
-		if w.Code != expected {
-			t.Fatalf("%s %s %d (expected %d): %s", action, id, w.Code, expected, w.Body)
-		}
-		return w.Body.String()
-	}
-	pub, fp := publicFixture(t)
-	second, fp2 := publicFixture(t)
-	request(ordinary, "a", "add", "mac", pub, 403)
-	request(viewer, "a", "list", "", "", 403)
-	request(owner, "a", "add", "mac", pub, 200)
-	request(owner, "a", "add", "mac", pub, 200)
-	request(owner, "a", "add", "mac", second, 409)
-	request(other, "a", "add", "other", pub, 409)
-	request(other, "a", "remove", "mac", "", 409)
-	request(ordinary, "a", "remove", "mac", "", 403)
-	if _, e := s.access(2211, "developer", fp); e == nil {
-		t.Fatal("wrong instance")
-	}
-	a, e := s.access(2210, "developer", fp)
-	if e != nil || a.name != "owner" {
-		t.Fatal("owner")
-	}
-	if strings.Contains(request(ordinary, "a", "list", "", "", 200), fp) {
-		t.Fatal("cross-key disclosure")
-	}
-	request(other, "b", "add", "mac", pub, 200)
-	request(owner, "a", "add", "laptop", second, 200)
-	if _, e = s.access(2210, "developer", fp2); e != nil {
+		return s.save(b)
+	}); e != nil {
 		t.Fatal(e)
 	}
-	if strings.Contains(invoke(g, viewer, "GET", root, "").Body.String(), "ssh_port") {
-		t.Fatal("viewer got ssh target")
-	}
-	if got := strings.Count(invoke(g, owner, "GET", root, "").Body.String(), "ssh_port"); got != 1 {
-		t.Fatal(got)
-	}
-	if strings.Contains(invoke(g, restricted, "GET", root, "").Body.String(), `"id":"b"`) {
-		t.Fatal("instance list leak")
-	}
-	request(restricted, "b", "add", "mac", second, 404)
-	for _, op := range []string{"start", "stop", "exec", "spec", "delete"} {
-		if invoke(g, restricted, "POST", root+"/b/"+op, "{}").Code != 404 {
-			t.Fatal("out of bounds", op)
-		}
-	}
-	w := invoke(g, restricted, "POST", root+"/a/delete", `{"confirm":"a,b"}`)
-	if w.Code != 409 || strings.Contains(w.Body.String(), "a,b") {
-		t.Fatal("paired target outside grant")
-	}
-	request(owner, "a", "remove", fp, "", 200)
-	if _, e = s.access(2210, "developer", fp); e == nil {
-		t.Fatal("revoked")
-	}
-	if _, e = s.access(2210, "developer", fp2); e != nil {
-		t.Fatal("unrelated key removed")
-	}
-	request(owner, "a", "add", "mac", pub, 200)
-	if v, e := s.access(2210, "developer", fp); e != nil || v.bindingID == a.bindingID {
-		t.Fatal("stale session")
-	}
-	if e = s.keyCommand([]string{"revoke", "owner"}, io.Discard); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = s.access(2210, "developer", fp); e == nil {
-		t.Fatal("grant revoked")
-	}
-	if _, e = s.access(2211, "developer", fp); e != nil {
-		t.Fatal("unrelated instance revoked")
-	}
-}
-func TestLegacyAndRebinding(t *testing.T) {
-	s, _ := twoInstances(t)
-	_, e := s.issue("key", []string{"alice"}, []string{"read", "ssh"}, time.Hour)
+	admin, e := s.issueFor("admin", []string{"alice"}, validScopes, time.Hour, []string{"*"})
 	if e != nil {
 		t.Fatal(e)
 	}
+	guest, e := s.issueFor("guest", []string{"alice"}, []string{"read", "ssh", "users", "exec"}, time.Hour, []string{"ben"}, "a")
+	if e != nil {
+		t.Fatal(e)
+	}
+	const root = "/v1/accounts/alice/instances/"
+	req := func(k, id string, r registration, code int) {
+		raw, _ := json.Marshal(r)
+		w := invoke(g, k, "POST", root+id+"/ssh-keys", string(raw))
+		if w.Code != code {
+			t.Fatalf("want %d got %d %s", code, w.Code, w.Body)
+		}
+	}
 	pub, fp := publicFixture(t)
-	if e = s.locked(func(b *book) error {
-		g := b.Keys["key"]
-		if e := json.Unmarshal([]byte(`{"Fingerprints":["legacy"]}`), &g); e != nil {
+	a := registration{User: "anna", Action: "add", Label: "mac", Public: pub}
+	req(guest, "a", a, 403)
+	req(guest, "b", a, 404)
+	req(admin, "a", a, 200)
+	if _, e = s.access(2210, "anna", fp); e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range []struct {
+		port int
+		name string
+	}{{2210, "ben"}, {2210, "developer"}, {2211, "anna"}} {
+		if _, e = s.access(v.port, v.name, fp); e == nil {
+			t.Fatal("cross user or instance")
+		}
+	}
+	for _, cmd := range []string{"disable", "add"} {
+		if w := invoke(g, guest, "POST", root+"a/users", `{"action":"`+cmd+`","user":"anna"}`); w.Code != 403 {
+			t.Fatal(w.Code)
+		}
+	}
+	if w := invoke(g, guest, "POST", root+"a/exec", `{"user":"anna","argv":["id"]}`); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if e := s.locked(func(b *book) error {
+		if e := b.revise(staff, userRequest{"disable", "anna"}); e != nil {
 			return e
 		}
-		b.Keys["key"] = g
 		return s.save(b)
 	}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = s.access(2210, "developer", "legacy"); e == nil {
-		t.Fatal("legacy account-wide access")
+	if _, e = s.access(2210, "anna", fp); e == nil {
+		t.Fatal("disabled")
 	}
-	if e = s.locked(func(b *book) error {
-		if _, e := b.applyKey("key", "user-alice", "a", registration{"add", "device", pub}, false); e != nil {
+	if e := s.locked(func(b *book) error {
+		if e := b.revise(staff, userRequest{"enable", "anna"}); e != nil {
 			return e
 		}
-		v := b.Ports[2210]
-		v.ID = "fresh"
-		b.Ports[2210] = v
+		if b.People[subject{staff, "anna"}].UID != 2001 {
+			t.Fatal("UID changed")
+		}
 		return s.save(b)
 	}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = s.access(2210, "developer", fp); e == nil {
-		t.Fatal("reused port")
+	if _, e = s.access(2210, "anna", fp); e == nil {
+		t.Fatal("pending")
 	}
-	if _, e = s.change("alice", true); e != nil {
+	if e := s.locked(func(b *book) error {
+		b.Sync[staff] = syncState{State: "ready"}
+		delete(b.Keys, "admin")
+		return s.save(b)
+	}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = s.add(context.Background(), "bad token", false, false, false); e == nil {
-		t.Fatal("bad login")
+	if _, e = s.access(2210, "anna", fp); e == nil {
+		t.Fatal("no grant")
 	}
-	if e = s.keyCommand([]string{"list"}, new(bytes.Buffer)); e != nil {
+	if _, e = s.issueFor("replacement", []string{"alice"}, []string{"read", "ssh"}, time.Hour, []string{"anna"}); e != nil {
 		t.Fatal(e)
+	}
+	if _, e = s.access(2210, "anna", fp); e != nil {
+		t.Fatal("key should belong to user", e)
 	}
 }

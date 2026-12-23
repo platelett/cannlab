@@ -19,25 +19,34 @@ import (
 // Account IDs are stable even if the GitCode login changes.
 type grant struct {
 	Instances []string
-	SSHKeys   []sshBinding
+	Users     []string
 	Digest    string
 	IDs       []string
 	Scopes    []string
 	Expires   time.Time
 }
 
-var validScopes = []string{"read", "start", "stop", "create", "delete", "ssh", "exec", "ssh-keys"}
+var validScopes = []string{"read", "start", "stop", "create", "delete", "ssh", "exec", "ssh-keys", "users"}
 
-const keyHelp = `key create --name 名称 --accounts 用户名1,用户名2 [--scopes read,start,stop,create,delete,ssh,exec,ssh-keys] [--instances ID1,ID2] [--ttl 720h]
+const keyHelp = `key create --name 名称 --accounts 账号 [--instances ID1,ID2] [--users 用户1,用户2] [--scopes read,start,stop,create,delete,ssh,exec,ssh-keys,users] [--ttl 720h]
 key list
-key ssh-add 授权名 账号 实例ID 标签 < 客户端公钥文件
-key ssh-list 授权名 账号 实例ID
-key ssh-remove 授权名 账号 实例ID 标签或指纹
-key ssh-manage 授权名 on|off
 key revoke 名称
-默认仅 read，30 天过期。新 Key 只输出一次。`
+默认只读。Linux 用户范围必须显式指定，* 代表全部。`
 
-func (s store) issue(name string, users, scopes []string, ttl time.Duration, instances ...string) (string, error) {
+func (s store) issue(name string, accounts, scopes []string, ttl time.Duration, ids ...string) (string, error) {
+	return s.issueFor(name, accounts, scopes, ttl, nil, ids...)
+}
+func (s store) issueFor(name string, users, scopes []string, ttl time.Duration, linux []string, instances ...string) (string, error) {
+	for _, n := range linux {
+		if n != "*" && !validLogin(n) {
+			return "", errors.New("无效的 Linux 用户名")
+		}
+	}
+	for _, scope := range scopes {
+		if slices.Contains([]string{"users", "ssh", "exec", "ssh-keys"}, scope) && len(linux) == 0 {
+			return "", errors.New("请用 --users 明确授权 Linux 用户")
+		}
+	}
 	if len(instances) > 0 {
 		if len(users) != 1 || slices.Contains(scopes, "create") {
 			return "", errors.New("限定实例时应指定单个账号，不能授予账号级 create")
@@ -62,7 +71,7 @@ func (s store) issue(name string, users, scopes []string, ttl time.Duration, ins
 	}
 	key := "cl_" + base64.RawURLEncoding.EncodeToString(generateBytes(32))
 	sum := sha256.Sum256([]byte(key))
-	g := grant{Instances: instances, Digest: hex.EncodeToString(sum[:]), Scopes: scopes, Expires: time.Now().UTC().Add(ttl).Truncate(time.Second)}
+	g := grant{Users: linux, Instances: instances, Digest: hex.EncodeToString(sum[:]), Scopes: scopes, Expires: time.Now().UTC().Add(ttl).Truncate(time.Second)}
 	e := s.locked(func(b *book) error {
 		if _, exists := b.Keys[name]; exists {
 			return errors.New("Key 名称已存在")
@@ -86,6 +95,9 @@ func (s store) issue(name string, users, scopes []string, ttl time.Duration, ins
 			b.Keys = map[string]grant{}
 		}
 		b.Keys[name] = g
+		if e := audit(b.tx.Tx, "local", "key.create", target{}, name, "ok"); e != nil {
+			return e
+		}
 		return s.save(b)
 	})
 	if e != nil {
@@ -96,7 +108,7 @@ func (s store) issue(name string, users, scopes []string, ttl time.Duration, ins
 func generateBytes(n int) []byte { b := make([]byte, n); rand.Read(b); return b }
 func (b *book) dropAccess(id string) {
 	for name, g := range b.Keys {
-		g.SSHKeys = slices.DeleteFunc(g.SSHKeys, func(k sshBinding) bool { return k.Account == id })
+
 		g.IDs = slices.DeleteFunc(g.IDs, func(x string) bool { return x == id })
 		if len(g.IDs) == 0 {
 			delete(b.Keys, name)
@@ -124,14 +136,13 @@ func (s store) keyCommand(a []string, out io.Writer) error {
 		return nil
 	}
 	switch a[0] {
-	case "ssh-add", "ssh-remove", "ssh-list", "ssh-manage":
-		return s.localKeys(a, out)
 	case "create":
 		fs := flag.NewFlagSet("create", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		name := fs.String("name", "", "")
 		users := fs.String("accounts", "", "")
 		scopes := fs.String("scopes", "read", "")
+		linux := fs.String("users", "", "")
 		targets := fs.String("instances", "", "")
 		ttl := fs.Duration("ttl", 720*time.Hour, "")
 		if fs.Parse(a[1:]) != nil || fs.NArg() != 0 {
@@ -143,7 +154,11 @@ func (s store) keyCommand(a []string, out io.Writer) error {
 				ids = strings.Split(*targets, ",")
 			}
 		})
-		key, e := s.issue(*name, strings.Split(*users, ","), strings.Split(*scopes, ","), *ttl, ids...)
+		var allowed []string
+		if *linux != "" {
+			allowed = strings.Split(*linux, ",")
+		}
+		key, e := s.issueFor(*name, strings.Split(*users, ","), strings.Split(*scopes, ","), *ttl, allowed, ids...)
 		if e != nil {
 			return e
 		}
@@ -156,7 +171,7 @@ func (s store) keyCommand(a []string, out io.Writer) error {
 				names = append(names, name)
 			}
 			sort.Strings(names)
-			fmt.Fprintln(out, "NAME  ACCOUNTS  SCOPES  EXPIRES_UTC  SSH_KEYS  INSTANCES")
+			fmt.Fprintln(out, "NAME  ACCOUNTS  SCOPES  EXPIRES_UTC  USERS  INSTANCES")
 			for _, name := range names {
 				g := b.Keys[name]
 				var users []string
@@ -167,7 +182,7 @@ func (s store) keyCommand(a []string, out io.Writer) error {
 				if len(g.Instances) > 0 {
 					bounds = strings.Join(g.Instances, ",")
 				}
-				fmt.Fprintln(out, name, strings.Join(users, ","), strings.Join(g.Scopes, ","), g.Expires.Format(time.RFC3339), len(g.SSHKeys), bounds)
+				fmt.Fprintln(out, name, strings.Join(users, ","), strings.Join(g.Scopes, ","), g.Expires.Format(time.RFC3339), strings.Join(g.Users, ","), bounds)
 			}
 			return nil
 		})
@@ -180,6 +195,9 @@ func (s store) keyCommand(a []string, out io.Writer) error {
 				return errors.New("没有该 Key")
 			}
 			delete(b.Keys, a[1])
+			if e := audit(b.tx.Tx, "local", "key.revoke", target{}, a[1], "ok"); e != nil {
+				return e
+			}
 			return s.save(b)
 		})
 	}

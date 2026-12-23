@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -32,6 +31,10 @@ type account struct {
 	Host  bool   `json:",omitempty"`
 }
 type book struct {
+	tx     stateTx
+	People map[subject]person
+	Sync   map[target]syncState
+
 	Ports    map[int]binding
 	Keys     map[string]grant
 	Active   string
@@ -79,51 +82,6 @@ func (s store) verify(ctx context.Context, token string) (identity, error) {
 	return p, nil
 }
 
-// Serialise updates across separate docker exec processes. Network operations
-// run outside the lock. A command takes a single account snapshot.
-func (s store) locked(fn func(*book) error) error {
-	dir, e := os.Open(s.dir)
-	if e != nil {
-		return e
-	}
-	defer dir.Close()
-	if e = unix.Flock(int(dir.Fd()), unix.LOCK_EX); e != nil {
-		return e
-	}
-	var b book
-	raw, e := os.ReadFile(filepath.Join(s.dir, "accounts.json"))
-	if e == nil {
-		if json.Unmarshal(raw, &b) != nil || b.Accounts == nil {
-			return errors.New("无法读取账号索引，已停止操作")
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
-	return fn(&b)
-}
-func (s store) save(b *book) error {
-	data, e := json.Marshal(b)
-	if e != nil {
-		return e
-	}
-	f, e := os.CreateTemp(s.dir, ".accounts-*")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	_, e = f.Write(data)
-	if e == nil {
-		e = f.Sync()
-	}
-	ce := f.Close()
-	if e != nil {
-		return e
-	}
-	if ce != nil {
-		return ce
-	}
-	return os.Rename(f.Name(), filepath.Join(s.dir, "accounts.json"))
-}
 func (s store) temporary(a account) string {
 	if !strings.HasPrefix(a.Temp, ".login-") || filepath.Base(a.Temp) != a.Temp {
 		return ""
@@ -257,6 +215,19 @@ func (s store) change(user string, logout bool) (string, error) {
 		if logout {
 			delete(b.Accounts, id)
 			b.dropAccess(id)
+			for k, v := range b.People {
+				if k.Account == id {
+					v.Enabled = false
+					v.Keys = nil
+					b.People[k] = v
+					b.invalidate(k.target)
+				}
+			}
+			for port, v := range b.Ports {
+				if v.Account == id {
+					delete(b.Ports, port)
+				}
+			}
 			if b.Active == id {
 				b.Active = ""
 			}

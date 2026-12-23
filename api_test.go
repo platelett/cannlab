@@ -71,7 +71,7 @@ func TestAccounts(t *testing.T) {
 	if e := s.status(context.Background(), &out, true, true); e != nil || strings.Contains(out.String(), "secret-") {
 		t.Fatal("bad status")
 	}
-	data, _ := os.ReadFile(filepath.Join(s.dir, "accounts.json"))
+	data, _ := os.ReadFile(filepath.Join(s.dir, "gateway.db"))
 	if bytes.Contains(data, []byte("secret-b")) {
 		t.Fatal("tmp credential persisted")
 	}
@@ -106,7 +106,7 @@ func TestAPIIsolation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	data, _ := os.ReadFile(filepath.Join(s.dir, "accounts.json"))
+	data, _ := os.ReadFile(filepath.Join(s.dir, "gateway.db"))
 	if bytes.Contains(data, []byte(key)) {
 		t.Fatal("plaintext API key")
 	}
@@ -141,7 +141,7 @@ func TestGrants(t *testing.T) {
 	s := demo(t)
 	addTwo(t, s)
 	g := newGateway(s)
-	key, e := s.issue("both", []string{"alice", "bob"}, validScopes, time.Hour)
+	key, e := s.issueFor("both", []string{"alice", "bob"}, validScopes, time.Hour, []string{"demo"})
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -9,7 +9,8 @@ import (
 	"log"
 	"net"
 	"os"
-	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,34 +19,39 @@ import (
 )
 
 type sshAccess struct {
-	route                  binding
-	token, name, bindingID string
+	route                         binding
+	token, name, bindingID, linux string
+	uid                           int
 }
 
+func (x sshAccess) person() person {
+	return person{Name: x.linux, UID: x.uid, GID: x.uid, Enabled: true}
+}
 func (s store) access(port int, user, fp string) (sshAccess, error) {
 	var x sshAccess
 	e := s.locked(func(b *book) error {
 		v, ok := b.Ports[port]
-		if ok && user == v.User && fp != "" {
+		t := target{v.Account, v.ID}
+		p := b.People[subject{t, user}]
+		if ok && p.Enabled && validLogin(user) && user != v.User && b.Sync[t].State == "ready" && fp != "" {
+			var allowed []string
 			for name, g := range b.Keys {
-				if !time.Now().Before(g.Expires) || !slices.Contains(g.IDs, v.Account) || !slices.Contains(g.Scopes, "ssh") || !permitsInstance(g.Instances, v.ID) {
-					continue
+				if g.permits(t, user, "ssh") {
+					allowed = append(allowed, name)
 				}
-				for _, entry := range g.SSHKeys {
-					if !entry.belongs(v.Account, v.ID) || entry.Fingerprint != fp || entry.Serial == "" {
-						continue
-					}
-					if x.bindingID != "" {
-						return errors.New("ambiguous SSH grant")
-					}
-					if t := s.token(b.Accounts[v.Account]); t != "" {
-						x = sshAccess{v, t, name, entry.Serial}
+			}
+			sort.Strings(allowed)
+			if len(allowed) > 0 {
+				for _, entry := range p.Keys {
+					if entry.Fingerprint == fp && entry.Serial != "" {
+						token := s.token(b.Accounts[v.Account])
+						if token != "" {
+							x = sshAccess{v, token, allowed[0], entry.Serial, user, p.UID}
+							return nil
+						}
 					}
 				}
 			}
-		}
-		if x.bindingID != "" {
-			return nil
 		}
 		return errors.New("SSH access denied")
 	})
@@ -94,7 +100,7 @@ func (s store) serveSSH(port int, signer ssh.Signer, sock net.Conn) {
 				return
 			case <-ticker.C:
 				fresh, e := s.access(port, down.User(), fp)
-				if e != nil || fresh != grant {
+				if e != nil || fresh.route != grant.route || fresh.bindingID != grant.bindingID || fresh.token != grant.token || fresh.uid != grant.uid {
 					cancel()
 					return
 				}
@@ -108,6 +114,16 @@ func (s store) serveSSH(port int, signer ssh.Signer, sock net.Conn) {
 		return
 	}
 	defer up.Close()
+	t := target{grant.route.Account, grant.route.ID}
+	if e := s.reconcile(ctx, t, instance{Username: grant.route.User}, grant.token, up); e != nil {
+		log.Printf("sync port=%d: %v", port, e)
+		return
+	}
+	if fresh, e := s.access(port, down.User(), fp); e != nil || fresh != grant {
+		return
+	}
+	s.record(grant.name, "ssh.open", t, grant.linux, "ok")
+	defer s.record(grant.name, "ssh.close", t, grant.linux, "closed")
 	go func() { _ = up.Wait(); cancel() }()
 	slots := make(chan struct{}, 32)
 	for ch := range channels {
@@ -117,7 +133,7 @@ func (s store) serveSSH(port int, signer ssh.Signer, sock net.Conn) {
 		}
 		select {
 		case slots <- struct{}{}:
-			go func() { defer func() { <-slots }(); forwardChannel(ch, up) }()
+			go func() { defer func() { <-slots }(); forwardChannel(ch, up, grant.person()) }()
 		default:
 			_ = ch.Reject(ssh.ResourceShortage, "channel limit")
 		}
@@ -150,7 +166,7 @@ func cloudHost(host string, _ net.Addr, k ssh.PublicKey) error {
 	_, e = fmt.Fprintln(f, knownhosts.Line([]string{knownhosts.Normalize(host)}, k))
 	return e
 }
-func cloudSSH(ctx context.Context, access sshAccess) (ssh.Conn, error) {
+func cloudSSH(ctx context.Context, access sshAccess) (*ssh.Client, error) {
 	c := &client{token: access.token}
 	rows, e := inventory(ctx, c)
 	if e != nil {
@@ -178,21 +194,40 @@ func cloudSSH(ctx context.Context, access sshAccess) (ssh.Conn, error) {
 	ch := channel{20000 + binary.BigEndian.Uint16(nonce)%30000, binary.BigEndian.Uint32(nonce[2:]), extension}
 	go func() { _ = ch.relay(b, ws) }()
 	go func() { <-ctx.Done(); a.Close(); ws.Close() }()
-	cfg := &ssh.ClientConfig{User: r.user(), Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: cloudHost}
+	// Prefer the algorithm already pinned by the OpenSSH administrator client.
+	algorithms := []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	alias := "cannlab-" + access.route.ID + ":22"
+	if verify, err := knownhosts.New("/trust/known_hosts"); err == nil {
+		var mismatch *knownhosts.KeyError
+		if errors.As(verify(alias, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22}, signer.PublicKey()), &mismatch) && len(mismatch.Want) > 0 {
+			var preferred []string
+			for _, stored := range mismatch.Want {
+				for _, alg := range algorithms {
+					if stored.Key.Type() == alg || stored.Key.Type() == ssh.KeyAlgoRSA && (alg == ssh.KeyAlgoRSASHA512 || alg == ssh.KeyAlgoRSASHA256) {
+						preferred = append(preferred, alg)
+					}
+				}
+			}
+			if len(preferred) > 0 {
+				algorithms = preferred
+			}
+		}
+	}
+	cfg := &ssh.ClientConfig{HostKeyAlgorithms: algorithms, User: r.user(), Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: cloudHost}
 	_ = a.SetDeadline(time.Now().Add(25 * time.Second))
-	conn, opening, reqs, e := ssh.NewClientConn(a, "cannlab-"+access.route.ID+":22", cfg)
+	conn, opening, reqs, e := ssh.NewClientConn(a, alias, cfg)
 	if e != nil {
 		a.Close()
+		if strings.Contains(e.Error(), "host key mismatch") {
+			return nil, errors.New("instance host key mismatch")
+		}
+		if strings.Contains(e.Error(), "authenticate") {
+			return nil, errors.New("instance SSH authentication failed")
+		}
 		return nil, fmt.Errorf("instance SSH handshake failed (%T)", e)
 	}
 	_ = a.SetDeadline(time.Time{})
-	go ssh.DiscardRequests(reqs)
-	go func() {
-		for ch := range opening {
-			_ = ch.Reject(ssh.Prohibited, "no inbound forwarding")
-		}
-	}()
-	return conn, nil
+	return ssh.NewClient(conn, opening, reqs), nil
 }
 func allowedChannel(kind string, data []byte) bool {
 	if kind == "session" {
@@ -212,7 +247,7 @@ func allowedChannel(kind string, data []byte) bool {
 	}
 	return p.Host == "localhost" || p.Host == "127.0.0.1" || p.Host == "::1"
 }
-func forwardChannel(open ssh.NewChannel, up ssh.Conn) {
+func forwardChannel(open ssh.NewChannel, up ssh.Conn, p person) {
 	dst, back, e := up.OpenChannel(open.ChannelType(), open.ExtraData())
 	if e != nil {
 		_ = open.Reject(ssh.ConnectionFailed, "upstream unavailable")
@@ -227,18 +262,10 @@ func forwardChannel(open ssh.NewChannel, up ssh.Conn) {
 	go func() { _, _ = io.Copy(dst, src); _ = dst.CloseWrite() }()
 	go func() {
 		for req := range front {
-			allowed := slices.Contains([]string{"exec", "pty-req", "window-change", "shell", "subsystem", "signal", "break", "env"}, req.Type)
-			if req.Type == "subsystem" {
-				var v struct{ Name string }
-				allowed = ssh.Unmarshal(req.Payload, &v) == nil && v.Name == "sftp"
-			}
-			if req.Type == "env" {
-				var v struct{ Name, Value string }
-				allowed = ssh.Unmarshal(req.Payload, &v) == nil && (v.Name == "LANG" || v.Name == "TERM" || len(v.Name) > 3 && v.Name[:3] == "LC_")
-			}
+			kind, payload, allowed := rewrite(p, req)
 			var ok bool
 			if allowed {
-				ok, _ = dst.SendRequest(req.Type, req.WantReply, req.Payload)
+				ok, _ = dst.SendRequest(kind, req.WantReply, payload)
 			}
 			if req.WantReply {
 				_ = req.Reply(ok, nil)
