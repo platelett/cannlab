@@ -1,6 +1,6 @@
 services:
   lab:
-    image: ${CANNLAB_IMAGE:-ghcr.io/platelett/cannlab:4.0.0}
+    image: ${CANNLAB_IMAGE:-ghcr.io/platelett/cannlab:4.1.0}
     build: .
     init: true
     restart: unless-stopped

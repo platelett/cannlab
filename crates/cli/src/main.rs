@@ -1,3 +1,4 @@
+mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cannlab_core::*;
@@ -33,6 +34,56 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Create a project configuration for automatic snapshots.
+    Init,
+    /// Upload changed project files without booting an instance.
+    Sync {
+        instance: String,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// List or register a pinned package environment.
+    Env {
+        action: String,
+        instance: String,
+        name: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        shared: bool,
+        #[arg(long, default_value = "environment.toml")]
+        file: PathBuf,
+    },
+    /// Exclusively allocate the NPU and attach a time-limited shell.
+    Alloc {
+        #[command(flatten)]
+        project: workspace::Project,
+        instance: String,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = "30m")]
+        time: String,
+    },
+    /// Extend an automatic boot for a bounded interval.
+    Keepalive {
+        instance: String,
+        #[arg(long)]
+        time: String,
+    },
+    /// Download a job's declared results to a new directory.
+    Pull {
+        instance: String,
+        id: i64,
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// Queue the original script and frozen inputs again.
+    Rerun {
+        instance: String,
+        id: i64,
+    },
     Auth {
         op: String,
         #[arg(short = 'u', long)]
@@ -94,6 +145,8 @@ enum Cmd {
     },
     /// Queue a script, even while the instance is stopped.
     Submit {
+        #[command(flatten)]
+        project: workspace::Project,
         instance: String,
         script: PathBuf,
         #[arg(long)]
@@ -105,6 +158,8 @@ enum Cmd {
     },
     /// Queue argv and follow its output until completion.
     Run {
+        #[command(flatten)]
+        project: workspace::Project,
         instance: String,
         #[arg(long)]
         user: Option<String>,
@@ -136,9 +191,15 @@ enum Cmd {
 impl Cmd {
     fn target(&self) -> Option<&str> {
         match self {
-            Self::Auth { .. } | Self::List | Self::Create { .. } => None,
+            Self::Init | Self::Auth { .. } | Self::List | Self::Create { .. } => None,
             Self::SshConfig { instance } => instance.as_deref(),
-            Self::Show { instance }
+            Self::Alloc { instance, .. }
+            | Self::Sync { instance, .. }
+            | Self::Env { instance, .. }
+            | Self::Pull { instance, .. }
+            | Self::Rerun { instance, .. }
+            | Self::Keepalive { instance, .. }
+            | Self::Show { instance }
             | Self::Start { instance }
             | Self::Stop { instance }
             | Self::User { instance, .. }
@@ -279,18 +340,17 @@ impl Client {
         Ok(val)
     }
     async fn follow(&self, path: &str, id: i64, follow: bool, as_json: bool) -> Result<i32> {
-        let mut n = 0;
+        let mut shown = String::new();
         loop {
             let r = self
                 .call(path, Some(json!({"action":"logs","id":id})))
                 .await?;
             if !as_json {
                 let log = txt(&r["log"]);
-                if let Some(tail) = log.get(n..) {
-                    print!("{tail}");
-                    io::stdout().flush()?;
-                    n = log.len()
-                }
+                let tail = log.strip_prefix(shown.as_str()).unwrap_or(log);
+                print!("{tail}");
+                io::stdout().flush()?;
+                shown = log.to_string();
             }
             let state = txt(&r["state"]);
             let pending = matches!(state, "QUEUED" | "RUNNING" | "DISPATCHING" | "UNKNOWN");
@@ -323,7 +383,14 @@ impl Client {
         }
         Ok(())
     }
-    async fn ssh(&self, path: &str, v: &Value, u: String, args: Vec<String>) -> Result<i32> {
+    async fn ssh(
+        &self,
+        path: &str,
+        v: &Value,
+        u: String,
+        args: Vec<String>,
+        allocation: Option<i64>,
+    ) -> Result<i32> {
         let port = v["ssh_port"]
             .as_u64()
             .context("no authorized SSH mapping")?;
@@ -386,7 +453,13 @@ impl Client {
             !chosen.is_empty(),
             "no matching public key; check CANNLAB_IDENTITY_FILE"
         );
+        if allocation.is_some() {
+            cmd.arg("-tt");
+        }
         cmd.arg(format!("{u}@{}", self.host));
+        if let Some(id) = allocation {
+            cmd.arg(format!("cannlab-alloc {id}"));
+        }
         if !args.is_empty() {
             cmd.arg(argv(&args));
         }
@@ -423,6 +496,10 @@ fn list(rows: &[Value], json: bool) {
 }
 async fn run() -> Result<i32> {
     let opt = Cli::parse();
+    if matches!(opt.cmd, Cmd::Init) {
+        workspace::init()?;
+        return Ok(0);
+    }
     let (base, host) = endpoints(
         &env::var("CANNLAB_API_URL").context("set CANNLAB_API_URL=https://gateway.example.com")?,
         env::var("CANNLAB_SSH_HOST").ok(),
@@ -611,7 +688,9 @@ async fn run() -> Result<i32> {
             }
             ("ssh-keys", r)
         }
-        Cmd::Ssh { user, command, .. } => return c.ssh(&path, v, choose(v, user)?, command).await,
+        Cmd::Ssh { user, command, .. } => {
+            return c.ssh(&path, v, choose(v, user)?, command, None).await;
+        }
         Cmd::Exec { user, command, .. } => {
             let r = c
                 .call(
@@ -630,7 +709,76 @@ async fn run() -> Result<i32> {
             }
             return Ok(r["exit"].as_i64().unwrap_or(1) as i32);
         }
+        Cmd::Pull { to, id, .. } => {
+            workspace::pull(&c, &jobs, id, to).await?;
+            return Ok(0);
+        }
+        Cmd::Rerun { id, .. } => ("jobs", json!({"action":"rerun","id":id})),
+        Cmd::Keepalive { time, .. } => ("jobs", json!({"action":"keepalive","id":seconds(&time)?})),
+        Cmd::Env {
+            action,
+            name,
+            user,
+            shared,
+            file,
+            ..
+        } => {
+            let u = choose(v, user)?;
+            let definition = match action.as_str() {
+                "create" => workspace::environment(&file)?,
+                "list" | "remove" => Value::Null,
+                _ => bail!("expected create, list or remove"),
+            };
+            (
+                "jobs",
+                json!({"action":format!("env-{action}"),"user":u,"name":name,"shared":shared,"definition":definition}),
+            )
+        }
+        Cmd::Sync {
+            user, workspace, ..
+        } => {
+            let project = workspace::Project {
+                workspace: Some(workspace),
+                ..Default::default()
+            };
+            output(&project.stage(&c, &jobs, &choose(v, user)?).await?);
+            return Ok(0);
+        }
+        Cmd::Alloc {
+            time,
+            user,
+            project,
+            ..
+        } => {
+            let u = choose(v, user)?;
+            let spec = project.stage(&c, &jobs, &u).await?;
+            let job=c.call(&jobs,Some(json!({"action":"submit","project":spec,"interactive":true,"name":"interactive","user":u,"limit":seconds(&time)?}))).await?;
+            let id = job["id"].as_i64().context("missing id")?;
+            eprintln!(
+                "allocation {id} queued; cancel with cannlab cancel {} {id}",
+                txt(&v["name"])
+            );
+            let wait = async {
+                loop {
+                    let r = c
+                        .call(&jobs, Some(json!({"action":"logs","id":id})))
+                        .await?;
+                    match txt(&r["state"]) {
+                        "RUNNING" => break,
+                        "QUEUED" | "DISPATCHING" | "UNKNOWN" => sleep(Duration::from_secs(2)).await,
+                        state => bail!("allocation ended: {state}"),
+                    }
+                }
+                c.ssh(&path, v, u, vec![], Some(id)).await
+            };
+            let status = tokio::select! {r=wait=>r,_=tokio::signal::ctrl_c()=>Ok(130)};
+            let _ = c
+                .call(&jobs, Some(json!({"action":"cancel","id":id})))
+                .await;
+            return status;
+        }
         Cmd::Submit {
+            project,
             script,
             user,
             time,
@@ -638,18 +786,23 @@ async fn run() -> Result<i32> {
             ..
         } => {
             let data = read_limited(fs::File::open(&script)?, MAX_SCRIPT)?;
+            let u = choose(v, user)?;
+            let spec = project.stage(&c, &jobs, &u).await?;
             (
                 "jobs",
-                json!({"action":"submit","script":data,"limit":seconds(&time)?,"user":choose(v,user)?,"name":name.or_else(||script.file_name()?.to_str().map(String::from))}),
+                json!({"action":"submit","script":data,"project":spec,"limit":seconds(&time)?,"user":u,"name":name.or_else(||script.file_name()?.to_str().map(String::from))}),
             )
         }
         Cmd::Run {
+            project,
             command,
             user,
             time,
             ..
         } => {
-            let job=c.call(&jobs,Some(json!({"action":"submit","user":choose(v,user)?,"limit":seconds(&time)?,"script":format!("exec {}\n",argv(&command)),"name":command[0]}))).await?;
+            let u = choose(v, user)?;
+            let spec = project.stage(&c, &jobs, &u).await?;
+            let job=c.call(&jobs,Some(json!({"action":"submit","project":spec,"user":u,"limit":seconds(&time)?,"script":format!("exec {}\n",argv(&command)),"name":command[0]}))).await?;
             let id = job["id"].as_i64().context("missing job id")?;
             eprintln!("job {id}");
             return c.follow(&jobs, id, true, opt.json).await;
@@ -662,14 +815,30 @@ async fn run() -> Result<i32> {
         _ => bail!("unknown command"),
     };
     let r = c.call(&format!("{path}/{suffix}"), Some(b)).await?;
-    if suffix == "jobs" && r.is_array() && !opt.json {
-        println!("ID     USER        STATE           TIME LIMIT  NAME");
+    if suffix == "jobs"
+        && r.is_array()
+        && r.as_array()
+            .is_some_and(|rows| rows.first().is_none_or(|i| i["state"].is_string()))
+        && !opt.json
+    {
+        println!("POS   ID     USER        STATE           TIME LIMIT  NAME");
         for j in r.as_array().unwrap() {
             println!(
-                "{:<6} {:<11} {:<15} {:>6}s     {}",
-                j["id"],
+                "{:<5} {:<6} {:<11} {:<15} {:>6}s     {}",
+                j["position"]
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .unwrap_or("-".into()),
+                j["id"]
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .unwrap_or("-".into()),
                 safe(&j["user"]),
-                safe(&j["state"]),
+                if j["state"] == "QUEUED" && j["retry_at"].as_i64().unwrap_or_default() > now() {
+                    "CAPACITY".to_owned()
+                } else {
+                    safe(&j["state"])
+                },
                 j["limit"],
                 safe(&j["name"])
             )

@@ -394,50 +394,82 @@ fn remove_temp(name: String) {
         let _ = fs::remove_file(PathBuf::from("/home/lab").join(name));
     }
 }
+// Use the same authenticated, host-key checked transport as the scheduler.
+// The platform identity never passes through a file or a local TCP listener.
+struct Terminal(libc::termios);
+impl Terminal {
+    fn raw() -> Result<Self> {
+        let mut original = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut original) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut raw = original;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+        }
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self(original))
+    }
+    fn size() -> (u32, u32) {
+        let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut w) } == 0 && w.ws_col > 0 && w.ws_row > 0
+        {
+            (w.ws_col.into(), w.ws_row.into())
+        } else {
+            (80, 24)
+        }
+    }
+}
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0);
+        }
+    }
+}
 async fn admin_ssh(cl: &Cloud, v: &Value) -> Result<()> {
-    let id = text(&v["id"]);
-    let user = manager(v);
-    ensure!(ident(&user) && status(v) == "RUNNING", "not ready");
-    let key = cl.identity(&id).await?;
-    let mut ws = cl.tunnel(&id).await?;
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = l.local_addr()?.port();
-    let tmp = PathBuf::from("/home/lab").join(random());
-    private(&tmp, key.to_openssh(keys_for_line())?.as_bytes())?;
-    let relay = tokio::spawn(async move {
-        if let Ok((mut socket, _)) = l.accept().await {
-            let _ = tokio::io::copy_bidirectional(&mut ws, &mut socket).await;
+    let remote = tokio::time::timeout(Duration::from_secs(50), link::Remote::dial(cl, v)).await??;
+    let mut ch = remote.ssh.channel_open_session().await?;
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let _terminal = if interactive {
+        let (cols, rows) = Terminal::size();
+        ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        ch.request_shell(true).await?;
+        Some(Terminal::raw()?)
+    } else {
+        ch.exec(true, "/bin/bash -s").await?;
+        None
+    };
+    let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    // A blocking terminal read must not hold up runtime shutdown on remote exit.
+    std::thread::spawn(move || {
+        let mut buf = [0; 16384];
+        while let Ok(n) = io::stdin().read(&mut buf) {
+            if n == 0 || tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break;
+            }
         }
     });
-    let status = tokio::process::Command::new("ssh")
-        .args([
-            "-F",
-            "/dev/null",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "UserKnownHostsFile=/trust/known_hosts",
-            "-o",
-            &format!("HostKeyAlias=cannlab-{id}"),
-            "-p",
-            &port.to_string(),
-            "-i",
-        ])
-        .arg(&tmp)
-        .arg(format!("{user}@127.0.0.1"))
-        .status()
-        .await;
-    relay.abort();
-    let _ = fs::remove_file(tmp);
-    ensure!(status?.success(), "admin SSH failed");
+    let mut eof = false;
+    let mut code = None;
+    loop {
+        tokio::select! {
+        _=resize.recv(),if interactive=>{let (cols,rows)=Terminal::size();ch.window_change(cols,rows,0,0).await?;}
+        data=rx.recv(),if !eof=>if let Some(b)=data{ch.data(b.as_slice()).await?}else{eof=true;ch.eof().await?},
+        msg=ch.wait()=>match msg{
+        Some(russh::ChannelMsg::Data{data})=>{let mut out=io::stdout().lock(); out.write_all(&data)?;out.flush()?;}
+        Some(russh::ChannelMsg::ExtendedData{data,..})=>io::stderr().write_all(&data)?,
+        Some(russh::ChannelMsg::ExitStatus{exit_status})=>code=Some(exit_status),
+        Some(russh::ChannelMsg::Failure)=>bail!("instance refused SSH session"),
+        Some(russh::ChannelMsg::Close)|None=>break,
+        _=>()
+        }
+        }
+    }
+    ensure!(code == Some(0), "admin SSH ended with status {code:?}");
     Ok(())
-}
-fn keys_for_line() -> russh::keys::ssh_key::LineEnding {
-    russh::keys::ssh_key::LineEnding::LF
 }

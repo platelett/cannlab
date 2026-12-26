@@ -96,26 +96,88 @@ impl Front {
         Ok((up, a.user.clone()))
     }
 }
+struct Attachment(Db, i64);
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        if let Ok(c) = self.0.conn() {
+            let _ = c.execute(
+                "UPDATE jobs SET cancel=1 WHERE id=? AND finished=0",
+                [self.1],
+            );
+        }
+    }
+}
+fn attach(db: &Db, a: &Access, id: i64) -> Result<(Attachment, String)> {
+    let current = access_for_serial(db, a)?;
+    let run=db.write(|c|{
+ let run:String=c.query_row("SELECT run_id FROM jobs JOIN job_specs USING(id) WHERE id=? AND interactive=1 AND attached=0 AND cancel=0 AND state='RUNNING' AND authority=? AND account=? AND instance=? AND username=?",params![id,current.digest,a.t.account,a.t.id,a.user.name],|r|r.get(0)).context("allocation unavailable")?;
+ c.execute("UPDATE job_specs SET attached=1 WHERE id=?",[id])?;
+ audit(c,&current.name,"alloc.attach",&a.t,&a.user.name,&id.to_string())?;
+ Ok(run)
+ })?;
+    Ok((Attachment(db.clone(), id), run))
+}
+fn access_for_serial(db: &Db, a: &Access) -> Result<Policy> {
+    let digest: String = db.conn()?.query_row(
+        "SELECT digest FROM bindings WHERE serial=?",
+        [&a.serial],
+        |r| r.get(0),
+    )?;
+    let p = db.grant(&digest)?;
+    ensure!(
+        p.scope("jobs") && p.scope("ssh") && p.target(&a.t) && p.user(&a.user.name),
+        "forbidden"
+    );
+    Ok(p)
+}
 async fn relay(
     mut down: Channel<server::Msg>,
     mut up: Channel<russh::client::Msg>,
     runner: Arc<Remote>,
-    u: User,
+    a: Access,
+    app: App,
 ) -> Result<()> {
+    let u = &a.user;
+    let mut allocation = None::<Attachment>;
+    let mut clock = tokio::time::interval(Duration::from_secs(3));
+    let mut terminal = false;
+    let mut warned = false;
     let mut launched = false;
     loop {
         tokio::select! {
+        _=clock.tick(),if terminal||allocation.is_some()=>{
+            if let Some(ref job)=allocation{
+                let running:bool=app.db.conn()?.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND state='RUNNING' AND cancel=0 AND finished=0)",[job.1],|r|r.get(0))?;
+                if !running{let _=down.close().await;let _=up.close().await;break}
+            }else if terminal{
+                let idle:Option<i64>=app.db.conn()?.query_row("SELECT idle FROM power p WHERE account=? AND instance=? AND idle>0 AND phase='ON' AND NOT EXISTS(SELECT 1 FROM extensions e WHERE e.account=p.account AND e.instance=p.instance AND until_at>?)",params![a.t.account,a.t.id,now()],|r|r.get(0)).optional()?;
+                if let Some(start)=idle{
+                    let left=app.idle-(now()-start);
+                    if left<=60&&!warned{
+                        down.data_bytes(format!("\r\n[CANNLab] Automatic shutdown in {}s. Save your work.\r\n",left.max(0)).into_bytes()).await?;warned=true
+                    }
+                }else{warned=false}
+            }
+        }
         msg=down.wait()=>match msg{
         Some(M::Data{data})=>up.data_bytes(data).await?,
         Some(M::Eof)=>up.eof().await?,
         Some(M::RequestPty{term,col_width,row_height,pix_width,pix_height,terminal_modes,..}) if !launched=>{
-        let term=if ident(&term){&term}else{"xterm-256color"};
+        terminal=true; let term=if ident(&term){&term}else{"xterm-256color"};
         up.request_pty(false,term,col_width,row_height,pix_width,pix_height,&terminal_modes).await?
         }
         Some(M::WindowChange{col_width,row_height,pix_width,pix_height})=>up.window_change(col_width,row_height,pix_width,pix_height).await?,
-        Some(M::Exec{command,..}) if !launched=>{launched=true;up.exec(true,runner.command(&u,"exec",std::str::from_utf8(&command)?)?).await?;}
-        Some(M::RequestShell{..}) if !launched=>{launched=true;up.exec(true,runner.command(&u,"shell","")?).await?;}
-        Some(M::RequestSubsystem{name,..}) if !launched&&name=="sftp"=>{launched=true;up.exec(true,runner.command(&u,"sftp","")?).await?;}
+        Some(M::Exec{command,..}) if !launched=>{launched=true;
+        let cmd=std::str::from_utf8(&command)?;
+        let remote=if let Some(n)=cmd.strip_prefix("cannlab-alloc "){
+           ensure!(terminal,"allocation requires PTY");
+           let (lease,run)=attach(&app.db,&a,n.parse()?)?;
+           allocation=Some(lease);
+           runner.command(u,"attach",&run)?
+        }else{runner.command(u,"exec",cmd)?};
+        up.exec(true,remote).await?;}
+        Some(M::RequestShell{..}) if !launched=>{launched=true;up.exec(true,runner.command(u,"shell","")?).await?;}
+        Some(M::RequestSubsystem{name,..}) if !launched&&name=="sftp"=>{launched=true;up.exec(true,runner.command(u,"sftp","")?).await?;}
         Some(M::Signal{signal}) if launched=>up.signal(signal).await?,
         Some(M::Close)|None=>{let _=up.close().await;break}
         _=>()
@@ -185,11 +247,15 @@ impl server::Handler for Front {
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<()> {
-        let (up, user) = self.upstream().await?;
+        let (up, _) = self.upstream().await?;
+        let app = self.app.clone();
+        let access = self.access.clone().context("unauthorized")?;
         let remote = up.ssh.channel_open_session().await?;
         reply.accept().await;
         tokio::spawn(async move {
-            let _ = relay(ch, remote, up, user).await;
+            if let Err(e) = relay(ch, remote, up, access, app).await {
+                eprintln!("session ended: {e}");
+            }
         });
         Ok(())
     }

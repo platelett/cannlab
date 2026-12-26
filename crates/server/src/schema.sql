@@ -25,3 +25,7 @@ PRAGMA user_version=4;
 CREATE TABLE IF NOT EXISTS bindings(serial TEXT PRIMARY KEY, digest TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS remove_binding AFTER DELETE ON public_keys
 BEGIN DELETE FROM bindings WHERE serial=OLD.serial; END;
+CREATE TABLE IF NOT EXISTS job_specs(id INTEGER PRIMARY KEY,interactive INTEGER NOT NULL DEFAULT 0,attached INTEGER NOT NULL DEFAULT 0,manifest TEXT NOT NULL DEFAULT '{}',stage TEXT NOT NULL DEFAULT '',template TEXT NOT NULL DEFAULT '',outputs TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS plans(account TEXT,instance TEXT,owner TEXT,name TEXT,definition TEXT NOT NULL,PRIMARY KEY(account,instance,owner,name));
+CREATE TABLE IF NOT EXISTS extensions(account TEXT,instance TEXT,username TEXT,until_at INTEGER,PRIMARY KEY(account,instance));
+PRAGMA user_version=5;

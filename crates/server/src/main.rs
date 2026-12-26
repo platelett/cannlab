@@ -18,6 +18,7 @@ mod db;
 mod gateway;
 mod link;
 mod scheduler;
+mod staging;
 
 #[derive(Clone)]
 struct App {
@@ -34,13 +35,6 @@ impl Drop for Activity {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 map.remove(&self.1);
-                let t = &self.1;
-                let _ = self.0.db.conn().and_then(|c| {
-                    Ok(c.execute(
-                        "UPDATE power SET idle=0 WHERE account=? AND instance=? AND phase='ON'",
-                        params![t.account, t.id],
-                    )?)
-                });
             }
         }
     }
@@ -60,14 +54,7 @@ impl App {
     }
     fn enter(&self, t: &Target) -> Result<Activity> {
         let mut map = self.busy.lock().unwrap();
-        ensure!(
-            !self.exclusive.lock().unwrap().contains(t),
-            "instance reserved by scheduler"
-        );
-        ensure!(
-            !scheduler::blocked(&self.db, t)?,
-            "instance reserved by scheduler"
-        );
+        ensure!(!self.db.conn()?.query_row("SELECT EXISTS(SELECT 1 FROM power WHERE account=? AND instance=? AND phase='STOPPING')",params![t.account,t.id],|r|r.get::<_,bool>(0))?,"instance shutting down");
         *map.entry(t.clone()).or_default() += 1;
         Ok(Activity(self.clone(), t.clone()))
     }

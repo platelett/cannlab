@@ -1,5 +1,31 @@
 //! Invoked only by the gateway over the platform administrator's SSH channel.
 //! Never listens on a network socket. Job files are accessible to root only.
+#[cfg(target_os = "linux")]
+mod device;
+#[cfg(not(target_os = "linux"))]
+mod device {
+    use super::*;
+    pub fn init(_: &[User]) -> Result<()> {
+        bail!("Linux required")
+    }
+    pub fn monitor() -> Result<()> {
+        bail!("Linux required")
+    }
+    pub fn attach(_: &str, _: &User) -> Result<u32> {
+        bail!("Linux required")
+    }
+    pub struct Lease {
+        pub gid: u32,
+    }
+    impl Lease {
+        pub fn new(_: &Task) -> Result<Self> {
+            bail!("Linux required")
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {}
+    }
+}
 use anyhow::{Context, Result, bail, ensure};
 use cannlab_core::*;
 use serde::de::DeserializeOwned;
@@ -124,6 +150,7 @@ fn sync(users: Vec<User>) -> Result<()> {
     for u in &users {
         inspect(u)?;
     }
+    device::init(&users)?;
     for u in &users {
         let (exists, group) = inspect(u)?;
         if !u.enabled && !exists {
@@ -190,7 +217,7 @@ fn sync(users: Vec<User>) -> Result<()> {
                         .arg(&path)
                         .status()?
                         .success();
-                    ensure!(ok, "NPU permissions denied");
+                    ensure!(!ok, "NPU isolation failed");
                 }
             }
         }
@@ -198,7 +225,12 @@ fn sync(users: Vec<User>) -> Result<()> {
     println!("ready");
     Ok(())
 }
+#[cfg(target_os = "linux")]
+const DRIVER: &str = "/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64";
 fn as_user(u: &User, bin: &str) -> Result<Command> {
+    command_as(u, bin, None)
+}
+fn command_as(u: &User, bin: &str, allocation: Option<u32>) -> Result<Command> {
     ensure!(
         u.enabled && inspect(u)? == (true, true),
         "disabled or missing user"
@@ -211,11 +243,23 @@ fn as_user(u: &User, bin: &str) -> Result<Command> {
     c.current_dir(home(u)).env_clear().env("HOME",home(u)).env("USER",&u.name).env("LOGNAME",&u.name).env("SHELL","/bin/bash").env("TERM","xterm-256color").env("LANG","C.UTF-8")
  .env("PATH","/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
  .env("LD_LIBRARY_PATH","/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64");
-    let (uid, gid) = (u.uid, u.gid);
+    if allocation.is_none() {
+        c.env(
+            "PATH",
+            "/run/cannlab-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+    }
+    drop_ids(&mut c, u.uid, u.gid, allocation);
+    Ok(c)
+}
+fn drop_ids(c: &mut Command, uid: u32, gid: u32, allocation: Option<u32>) {
     // The only operations in this hook are async-signal-safe syscalls.
     unsafe {
         c.pre_exec(move || {
-            if libc::setgroups(0, std::ptr::null()) != 0
+            if libc::setgroups(
+                allocation.as_slice().len() as _,
+                allocation.as_slice().as_ptr(),
+            ) != 0
                 || libc::setgid(gid) != 0
                 || libc::setuid(uid) != 0
             {
@@ -228,7 +272,6 @@ fn as_user(u: &User, bin: &str) -> Result<Command> {
             Ok(())
         });
     }
-    Ok(c)
 }
 fn folder(id: &str) -> Result<PathBuf> {
     ensure!(ident(id), "bad job id");
@@ -269,7 +312,8 @@ fn supervise(dir: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
-    let mut cmd = as_user(&task.user, "/bin/bash")?;
+    let lease = device::Lease::new(&task)?;
+    let mut cmd = command_as(&task.user, "/bin/bash", Some(lease.gid))?;
     let (rx, tx) = std::io::pipe()?;
     let mut child = cmd
         .arg("-s")
@@ -337,13 +381,14 @@ fn supervise(dir: &Path) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     }
+    drop(lease);
     r.finished = now();
     persist(dir, &r)?;
     fs::remove_file(dir.join("script"))?;
     fs::remove_file(dir.join("task"))?;
     Ok(())
 }
-fn start(task: Task) -> Result<()> {
+fn start(task: Task, interactive: bool) -> Result<()> {
     task.validate()?;
     let dir = folder(&task.id)?;
     match fs::create_dir(&dir) {
@@ -353,6 +398,9 @@ fn start(task: Task) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
         _ => (),
+    }
+    if interactive {
+        fs::write(dir.join("interactive"), b"1")?;
     }
     fs::write(dir.join("task"), serde_json::to_vec(&task)?)?;
     fs::write(dir.join("script"), &task.script)?;
@@ -405,7 +453,8 @@ fn main() -> Result<()> {
     env::set_current_dir("/")?;
     match args.first().map(String::as_str) {
         Some("sync") => sync(input()?),
-        Some("start") => start(input()?),
+        Some("start" | "reserve") => start(input()?, args[0] == "reserve"),
+        Some("monitor") => device::monitor(),
         Some("supervise") => {
             let dir = folder(args.get(1).context("missing job")?)?;
             if supervise(&dir).is_err() {
@@ -430,7 +479,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&read_result(&dir)?)?);
             Ok(())
         }
-        Some("shell" | "exec" | "sftp") => {
+        Some("shell" | "exec" | "sftp" | "attach") => {
             let uid = args.get(2).context("uid")?.parse()?;
             let u = User {
                 name: args[1].clone(),
@@ -438,16 +487,39 @@ fn main() -> Result<()> {
                 gid: uid,
                 enabled: true,
             };
-            let mut cmd = as_user(
+            let attach = args[0] == "attach";
+            let group = if attach {
+                Some(device::attach(
+                    args.get(3).context("missing allocation")?,
+                    &u,
+                )?)
+            } else {
+                None
+            };
+            let mut cmd = command_as(
                 &u,
                 if args[0] == "sftp" {
                     "/usr/lib/openssh/sftp-server"
                 } else {
                     "/bin/bash"
                 },
+                group,
             )?;
+            if attach {
+                let dir = folder(args.get(3).context("missing allocation")?)?;
+                let task: Task = serde_json::from_slice(&fs::read(dir.join("task"))?)?;
+                let init = task
+                    .script
+                    .strip_suffix(&format!("exec sleep {}", task.limit + 10))
+                    .context("invalid allocation task")?;
+                cmd.arg("-c").arg(format!("{init}exec /bin/bash -i"));
+            }
             if args[0] == "shell" {
-                cmd.arg("-l");
+                if Path::new("/run/cannlab-tools/bashrc").exists() {
+                    cmd.args(["--rcfile", "/run/cannlab-tools/bashrc", "-i"]);
+                } else {
+                    cmd.arg("-l");
+                }
             }
             if args[0] == "exec" {
                 cmd.arg("-c").arg(args.get(3).context("command")?);

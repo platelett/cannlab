@@ -13,7 +13,7 @@ docker compose up -d --build
 **GitHub Container Registry**
 
 ```sh
-docker pull ghcr.io/platelett/cannlab:4.0.0
+docker pull ghcr.io/platelett/cannlab:4.1.0
 docker compose up -d --no-build
 ```
 
@@ -24,7 +24,7 @@ docker compose up -d --no-build
 ```sh
 grep '  cannlab-image-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
 docker load -i cannlab-image-linux-amd64.tar.gz
-docker tag ghcr.io/platelett/cannlab:4.0.0-amd64 ghcr.io/platelett/cannlab:4.0.0
+docker tag ghcr.io/platelett/cannlab:4.1.0-amd64 ghcr.io/platelett/cannlab:4.1.0
 docker compose up -d --no-build --pull never
 ```
 
@@ -35,13 +35,19 @@ docker compose up -d --no-build --pull never
 - 修改 `.env` 后运行 `docker compose up -d`。重建容器会中断当前连接并清空临时登录。SSH 客户端首次连接前，通过可信管理连接运行 `./lab port hostkey | ssh-keygen -lf -` 对照指纹。
 - 网关需要访问 GitCode、CANNLab 的 HTTPS 和 WSS 服务。账号需具备平台相应资源的访问权限。
 
+## 从 v4.0 升级
+
+先清空队列并结束旧会话，停止实例后备份整个 `/auth`、`/trust` 和原镜像。首次启动自动迁移 SQLite，保留已有账号、端口、用户和授权。回滚时需同时还原原数据库。请同步升级 CLI。旧的 `admin-ssh` 认证路径已替换为与作业相同的 Rust SSH 客户端，支持终端和管道输入，不再写出临时 SSH 私钥。
+
+参阅[项目和设备策略](workspaces.md)。设备策略不支持的节点会拒绝初始化。回滚前请关闭实例，确保临时设备 ACL 以及监控进程随实例重建清除。切勿让仍在运行的 v4.0 会话与新控制器混用。
+
 ## 从 v3 升级
 
 停服并备份数据库和密钥。首次启动会迁移 v3 SQLite 数据，旧公钥只有唯一匹配的有效 SSH 授权时才自动绑定，否则需管理员核对并重新登记。原有 Key 不自动增加 jobs 权限。回滚需恢复旧数据库及镜像。不得并行运行两个控制器。v2 JSON 数据不自动导入。
 
 ## 实例前提
 
-只用于平台和管理员明确授权的环境。目标实例需要 Linux、可持久化的 /home、可执行的 /run、sha256sum、getent、Bash、useradd、groupadd、usermod 和支持非交互 sudo 的平台管理账号。SFTP 需要 /usr/lib/openssh/sftp-server。首次启用前请核对这些路径和适用的平台规则。普通用户不会加入管理账号的组。实例没有现成的 NPU 设备时，不要求有 NPU。
+只用于平台和管理员明确授权的环境。目标实例需要 Linux、可持久化的 /home、可执行的 /run、sha256sum、getent、GNU tar、zstd、Bash、useradd、groupadd、usermod 和支持非交互 sudo 的平台管理账号。SFTP 需要 /usr/lib/openssh/sftp-server。首次启用前请核对这些路径和适用的平台规则。普通用户不会加入管理账号的组。实例没有现成的 NPU 设备时，不要求有 NPU。
 
 ## 管理员操作
 

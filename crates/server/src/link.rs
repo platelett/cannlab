@@ -164,7 +164,7 @@ impl Remote {
         ensure!(
             user.enabled
                 && !self.runner.is_empty()
-                && matches!(action, "exec" | "shell" | "sftp")
+                && matches!(action, "exec" | "shell" | "sftp" | "attach")
                 && !arg.contains('\0'),
             "invalid session"
         );
@@ -179,7 +179,7 @@ impl Remote {
     }
     pub async fn job(&self, id: &str, op: &str, body: &[u8]) -> Result<Outcome> {
         ensure!(
-            ident(id) && matches!(op, "start" | "cancel" | "status"),
+            ident(id) && matches!(op, "start" | "cancel" | "status" | "reserve"),
             "bad job request"
         );
         let r = self

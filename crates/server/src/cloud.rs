@@ -123,6 +123,16 @@ impl Cloud {
             req = req.json(&data)
         }
         let r = req.send().await.context("CANNLab network error")?;
+        if !r.status().is_success() && path == "/instances/start" {
+            let status = r.status();
+            let body = r.json::<Value>().await.unwrap_or_default();
+            let code: String = text(&body["error_code"])
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+                .take(40)
+                .collect();
+            bail!("GitCode HTTP {status} {code}")
+        }
         ensure!(r.status().is_success(), "GitCode HTTP {}", r.status());
         let obj: Value = r.json().await.context("unexpected CANNLab response")?;
         let code = text(&obj["error_code"]);

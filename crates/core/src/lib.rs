@@ -119,6 +119,16 @@ pub fn seconds(s: &str) -> Result<u64> {
     }
     Ok(n)
 }
+
+pub fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 768
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|s| !matches!(s, "" | "." | "..") && s.len() <= 255)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

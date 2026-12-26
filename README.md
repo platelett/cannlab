@@ -1,10 +1,16 @@
-# CANNLab 4.0.0
+# CANNLab 4.1.0
 
 用一条命令把任务交给网关。关机时按需启动 NPU 实例，运行结束后等待下一项任务，空闲时自动关机。提交后可断开客户端。网关同时提供多账号管理、标准 SSH、SFTP 和 Linux 用户恢复。
 
 [下载 CLI 和镜像](https://github.com/platelett/cannlab/releases/latest) · [部署与权限](docs/operations.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
 Independent Rust CLI, SSH gateway and on-demand job scheduler for CANNLab. This community project is unaffiliated with the platform. Use only with authorized environments. Platform interfaces may change without notice.
+
+## v4.1 工作流
+
+- 普通 SSH、SFTP、VS Code 和 `exec` 无需排队，可在实例开机期间并行使用 CPU。通过 `npu-smi info` 查看只读设备摘要。
+- `run`、`submit` 和 `alloc` 在同一实例上共用一条 FIFO 队列。`alloc` 等待资源后打开限时 NPU 终端。退出时自动释放。已建立的普通 SSH 会话不会获得计算权限。
+- `init` 为当前目录建立项目配置。`sync` 把本地代码按内容哈希增量同步到网关，无需开机。`pull` 下载指定的作业结果，`rerun` 复用原有脚本和快照。请阅读[项目、环境与资源分配](docs/workspaces.md)了解限制和迁移要求。
 
 ## 从客户端提交作业
 
@@ -24,14 +30,14 @@ cannlab history my-lab
 cannlab usage my-lab
 ```
 
-`run` 等待作业结束并输出日志。`submit` 只上传 Bash 脚本，返回作业 ID。示例中的 2 应换成实际 ID。工作目录是实例上该用户的主目录，请提前放好代码和数据。结束客户端不会取消作业，取消需显式执行 `cancel`。`--json` 便于脚本调用。多个 GitCode 账号可以用 `cannlab auth switch -u team` 切换，或执行 `cannlab -u team list`。
+`run` 等待作业结束并输出日志。`submit` 提交 Bash 脚本，返回作业 ID。示例中的 2 应换成实际 ID。默认在用户主目录执行。指定 `--workspace` 或在含 `cannlab.toml` 的目录里提交时，自动在独立快照目录启动。结束客户端不会取消作业，取消需显式执行 `cancel`。`--json` 便于脚本调用。多个 GitCode 账号可以用 `cannlab auth switch -u team` 切换，或执行 `cannlab -u team list`。
 
 ## 调度规则
 
 - 每个实例一条持久化 FIFO 队列，最多 128 项未结束作业，同时执行一项。不同实例可以并行。每项默认 1 小时，支持 1 秒到 4 小时，格式为 `90s`、`30m`、`2h` 或 `HH:MM:SS`。限时从 Runner 启动任务时计算。脚本和合并日志分别保留最多 512 KiB。历史查询返回最近 200 条。
 - 提交需 `read,jobs` 和相应 Linux 用户权限。关机时自动启动还需 `start,stop`。网关在调度时重新校验权限。撤销 Key 会取消等待中的工作，运行中的工作在控制器下一次成功连接时收到取消请求。
-- 手动开机的实例由用户自行关机。调度器启动的实例在队列清空、网关 SSH 和 exec 会话退出后，默认空闲 180 秒自动关机。环境变量 `CANNLAB_IDLE_SECONDS` 可设为 15 到 86400。需要接管空闲实例时执行 `cannlab start my-lab`。平台网页及其他直连会话无法被本服务识别。
-- 有排队或运行中的作业时暂停新的交互登录和手动电源操作。已有会话会延后调度。调度器断线后查询原作业状态，不会自动重放不确定的提交。`UNKNOWN` 代表等待确认，`LOST` 需检查实例和输出后再决定是否重提。
+- 手动开机的实例由用户自行关机。调度器启动的实例在队列清空后，默认空闲 180 秒自动关机。环境变量 `CANNLAB_IDLE_SECONDS` 可设为 15 到 86400。普通 SSH 不会阻止自动关机。需要保活时执行 `cannlab keepalive my-lab --time 30m`。平台网页及其他直连会话无法被本服务识别。
+- 有排队或运行中的作业时暂停手动电源操作。资源不足时最多按 30、60、90、120、180 秒退避五次。调度器断线后查询原作业状态，不会自动重放不确定的提交。`UNKNOWN` 代表等待确认，`LOST` 需检查实例和输出后再决定是否重提。
 - `usage` 展示用户作业卡秒、作业总卡时以及整台实例自动开机区间的估算卡时。卡数由实例描述识别。自动开机区间包含启动、空闲和关机等待，手动开机不计入此项。两项有重叠，不能相加。最终扣费以平台为准。
 - 网关断电、平台故障、Token 失效或开机响应不明确可能导致无法自动关机。Runner 本地执行限时，依靠进程组结束前台工作。请保持网关在线并检查平台余额。不要让任务自行脱离进程组。
 
@@ -44,6 +50,7 @@ cannlab user list my-lab
 cannlab exec my-lab --user alice -- uname -m
 cannlab ssh-config my-lab
 cannlab ssh my-lab --user alice
+cannlab alloc my-lab --user alice --time 20m
 ssh -p 2210 alice@ssh.example.com
 cannlab stop my-lab
 cannlab spec my-lab new-lab > new.local.json

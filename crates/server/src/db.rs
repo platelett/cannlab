@@ -94,8 +94,8 @@ impl Db {
             .open(&db.0)?;
         let c = db.conn()?;
         let ver: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(matches!(ver, 0 | 3 | 4), "unsupported database schema");
-        if ver != 4 {
+        ensure!(matches!(ver, 0 | 3 | 4 | 5), "unsupported database schema");
+        if ver != 5 {
             let tx = c.unchecked_transaction()?;
             tx.execute_batch(include_str!("schema.sql"))?;
             if ver == 3 {

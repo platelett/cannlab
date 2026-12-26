@@ -163,7 +163,13 @@ impl App {
         }
         let who = text(&b["user"]);
         let op = text(&b["action"]);
-        if action == "jobs" && op != "submit" {
+        if action == "jobs" && !matches!(op.as_str(), "submit" | "rerun") {
+            if matches!(
+                op.as_str(),
+                "sync" | "put" | "get" | "missing" | "env-create" | "env-list" | "env-remove"
+            ) {
+                return staging::request(&self.db, p, &t, &b, &op);
+            }
             return scheduler::reports(&self.db, p, &t, &op, b["id"].as_i64().unwrap_or(0));
         }
         let cl = self.cloud(&a)?;
@@ -293,6 +299,9 @@ impl App {
                     .run(&up.command(&user, "exec", &argv(&args))?, &[])
                     .await?
                     .as_json())
+            }
+            "jobs" if op == "rerun" => {
+                staging::rerun(&self.db, p, &t, b["id"].as_i64().unwrap_or_default(), v)
             }
             "jobs" => scheduler::submit(&self.db, p, &t, v, &b),
             _ => bail!("invalid action"),
